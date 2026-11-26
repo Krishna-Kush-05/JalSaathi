@@ -84,7 +84,7 @@
   JS.status = function (s) {
     if (!s) return { severity: 'info', title: 'Connecting', detail: 'Waiting for controller data.' };
     if (s.fault === 1) {
-      return { severity: 'crit', title: 'Dry-run / no-flow fault', detail: 'Pump stopped because no water flow was detected. Check sump water and clear the fault.' };
+      return { severity: 'crit', title: 'Possible Filling Failure', detail: 'No credible tank inflow response was detected while the pump ran. Check sump, pump, or plumbing and clear the fault.' };
     }
     if (s.fault === 2) {
       return { severity: 'crit', title: 'Max run timeout fault', detail: 'Pump ran past the safety limit and stopped. Inspect tank/sensor and clear the fault.' };
@@ -360,7 +360,7 @@
       if (b('lvl')) b('lvl').textContent = unknown ? 'Unavailable' : Math.round(pct) + '%';
       if (b('stored')) b('stored').textContent = unknown ? 'Unavailable' : Math.round((pct / 100) * s.cap) + ' / ' + Math.round(s.cap) + ' L';
       if (b('flow')) b('flow').textContent = h.num(s.flow, 1) + ' L/min';
-      if (b('mode')) b('mode').textContent = s.auto ? 'Auto' : 'Manual';
+      if (b('mode')) b('mode').textContent = s.auto ? (s.ovr ? 'Auto (Override)' : 'Auto') : 'Manual';
 
       const pill = b('pump-pill');
       const ptxt = b('pump-txt');
@@ -402,10 +402,18 @@
         bAuto.disabled = off;
         bMan.disabled = off;
       }
-      const pumpBlocked = off || !!s.auto || (!s.pump && (!!s.fault || unknown || s.lvl >= 90));
-      const pumpWhy = store.conn === 'crit' ? 'Controller offline' : s.auto ? 'Switch to Manual to control pump' : s.fault ? 'Clear fault first' : unknown ? 'Sensor fault active' : (!s.pump && s.lvl >= 90) ? 'Tank already full (>= 90%)' : '';
+      const restActive = !s.pump && (s.rest > 0);
+      const pumpBlocked = off || (!s.pump && (!!s.fault || unknown || s.lvl >= 90 || s.night >= 0 || restActive));
+      const pumpWhy = store.conn === 'crit' ? 'Controller offline'
+        : s.pump ? ''
+        : s.fault ? 'Clear fault first'
+        : unknown ? 'Sensor fault active'
+        : s.lvl >= 90 ? 'Tank already full (>= 90%)'
+        : s.night >= 0 ? 'Leak investigation running'
+        : restActive ? 'Pump resting (' + s.rest + ' s remaining)'
+        : '';
       if (bPump) {
-        bPump.textContent = s.pump ? 'Stop pump' : 'Start pump';
+        bPump.textContent = s.pump ? 'Stop pump' : (s.auto ? 'Start pump (1-cycle)' : 'Start pump');
         bPump.disabled = pumpBlocked;
         bPump.title = pumpWhy;
       }
@@ -418,7 +426,7 @@
         bNight.title = s.night >= 0 ? 'Night check already running' : s.pump ? 'Turn pump off first' : (unknown || s.lvl < 30) ? 'Needs a valid level of at least 30%' : '';
       }
       if (bReset) bReset.disabled = off;
-      if (b('ctrl-hint')) b('ctrl-hint').textContent = pumpWhy || 'Manual pump control ready.';
+      if (b('ctrl-hint')) b('ctrl-hint').textContent = pumpWhy || (s.pump ? 'Pump running; STOP is always available.' : s.auto ? 'Auto mode active (Start runs a one-cycle override).' : 'Manual pump control ready.');
       if (b('night-info')) {
         b('night-info').textContent = s.night >= 0
           ? 'Night check in progress: ' + s.night + ' s remaining.'

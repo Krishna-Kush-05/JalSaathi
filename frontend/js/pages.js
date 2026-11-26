@@ -8,9 +8,11 @@
   const EVENT_INFO = {
     PUMP_START_AUTO: ['info', 'Tank reached 25% so auto mode started the pump.', 'No action needed.'],
     PUMP_START_USER: ['info', 'Pump was started manually.', 'Monitor level or switch back to Auto.'],
+    PUMP_START_OVERRIDE: ['info', 'One-cycle manual override started in Auto mode.', 'Will return to Auto after stopping.'],
     STOP_FULL: ['info', 'Tank reached 90% and the pump stopped.', 'No action needed; overflow prevented.'],
     STOP_USER: ['info', 'Pump was stopped manually.', 'No action needed.'],
-    STOP_NO_FLOW: ['crit', 'Pump ran with no water flow (dry-run protection).', 'Check sump water and priming, then clear fault.'],
+    STOP_FILL_FAIL: ['crit', 'Possible Filling Failure: no credible inflow response.', 'Check sump, pump, and plumbing, then clear fault.'],
+    STOP_NO_FLOW: ['crit', 'Possible Filling Failure (legacy no-flow event).', 'Check sump, pump, and plumbing, then clear fault.'],
     STOP_TIMEOUT: ['crit', 'Pump exceeded maximum continuous run time.', 'Inspect plumbing and level sensor, then clear fault.'],
     STOP_SENSOR: ['crit', 'Pump stopped due to a level sensor fault.', 'Check JSN-SR04T wiring and clear path (>= 21 cm).'],
     FAULT_CLEARED: ['info', 'Active pump fault was cleared.', 'Verify pump operation on next cycle.'],

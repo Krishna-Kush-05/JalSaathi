@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-1-FLOW-ACCOUNTING` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-2-PUMP-SAFETY` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -34,6 +34,23 @@
 | **Verification** | `python tools/build_ui_header.py`, `node --check` on frontend JS files, Python unit verification of pulse accumulation (pump ON/OFF), calibration preservation, cost formula, and ultrasonic level calculation. |
 | **Limitations** | Firmware not compiled with ESP32 toolchain (`arduino-cli` not in PATH); physical YF-S201 and JSN-SR04T hardware not tested. |
 | **Git checkpoint** | Tag `PHASE-1-FLOW-ACCOUNTING` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 2 — Pump Control and Safety
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 2 — Pump Control and Safety |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `frontend/js/app.js`, `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Added one-cycle manual override (`autoOverride`) in Auto mode; enabled STOP whenever pump is running; replaced flow-pulse dry-run (`F_DRY`) with conservative filling-response monitoring (`F_FILL_FAIL` / `Possible Filling Failure` using `deltaVol + deltaOutlet` over adjustable `fillGrace` seconds); added `ovr`, `rest`, `fgr` to `/api/state` and `fgr` to `/api/set`; updated `app.js` and `pages.js` and regenerated `index_html.h`. |
+| **Reason** | Flow sensor is on tank outlet, not pump outlet; Auto-mode Start override and always-available STOP were required. |
+| **Verification** | `python tools/build_ui_header.py`, `node --check` on JS files, Python verification of `Estimated Inflow = deltaVol + deltaOutlet` under concurrent withdrawal, filling failure, and normal filling cases. |
+| **Limitations** | Hardware relay and ultrasonic/flow response not tested on physical ESP32. |
+| **Git checkpoint** | Tag `PHASE-2-PUMP-SAFETY` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---

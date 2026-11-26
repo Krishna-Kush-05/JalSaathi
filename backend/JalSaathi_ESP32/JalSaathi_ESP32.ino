@@ -25,7 +25,6 @@ const bool SOLENOID_ACTIVE_LOW = true;
 // ---------- Control constants ----------
 const float LOW_PCT = 25, HIGH_PCT = 90;                  // auto start / stop levels
 const unsigned long MIN_REST_MS = 30000;                  // pump rest time between runs
-const unsigned long DRY_GRACE_MS = 8000;                  // pump ON this long with no flow pulses -> dry-run fault
 const unsigned long MAX_RUN_MS = 10UL * 60000;            // longest allowed continuous run
 const float MIN_VALID_CM = 21;                            // JSN-SR04T blind zone
 const unsigned long NIGHT_CHECK_MS = 180000;              // demo: 3 min. Real use: 3 h scheduled by RTC/NTP
@@ -34,7 +33,7 @@ const float NIGHT_DROP_PCT = 5;                           // idle drop above thi
 // ---------- Settings (editable on the web page, stored in flash) ----------
 struct Cfg {
   float cap=20, emptyCm=50, fullCm=25, lpcd=135, tariff=30, ppl=450;
-  int res=4;
+  int res=4, fillGrace=30;
 } cfg;
 
 Preferences prefs;
@@ -45,12 +44,14 @@ WebServer server(80);
 
 // ---------- State ----------
 enum Fault {
-  F_NONE, F_DRY, F_TIMEOUT
+  F_NONE, F_FILL_FAIL, F_TIMEOUT
 };
 Fault fault = F_NONE;
 
-bool pumpOn = false, autoMode = true, sensorFault = false;
+bool pumpOn = false, autoMode = true, autoOverride = false, sensorFault = false;
 unsigned long pumpOnSince = 0, pumpOffSince = 0, lastFlowMs = 0;
+unsigned long fillCheckStartMs = 0;
+float fillCheckStartVol = 0, fillCheckStartOutlet = 0;
 volatile uint32_t pulses = 0;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t lastPulses = 0;
@@ -141,12 +142,16 @@ void pumpSet(bool on) {
   if (on) {
     pumpOnSince = millis();
     lastFlowMs = millis();
+    fillCheckStartMs = pumpOnSince;
+    fillCheckStartVol = lastVol;
+    fillCheckStartOutlet = dayOutletL;
     cyclesToday++;
   }
   else {
+    autoOverride = false;
     runSecondsToday += (millis() - pumpOnSince) / 1000UL;
     pumpOffSince = millis();
-    persistDay();
+    persistDay(false);
   }
 }
 
@@ -159,6 +164,7 @@ void loadCfg() {
   cfg.tariff = prefs.getFloat("tar", cfg.tariff);
   cfg.ppl = prefs.getFloat("ppl", cfg.ppl);
   cfg.res = prefs.getInt("res", cfg.res);
+  cfg.fillGrace = prefs.getInt("fgr", cfg.fillGrace);
   dayOutletL = prefs.getFloat("dol", 0);
   dayPulses = prefs.getUInt("dpls", 0);
   overflowStops = prefs.getInt("ovf", 0);
@@ -183,6 +189,7 @@ void saveCfg() {
   prefs.putFloat("tar", cfg.tariff);
   prefs.putFloat("ppl", cfg.ppl);
   prefs.putInt("res", cfg.res);
+  prefs.putInt("fgr", cfg.fillGrace);
 }
 
 void persistDay(bool force = false) {
@@ -391,20 +398,34 @@ void controlTask() {
       overflowStops++;
       pumpSet(false);
       addEvent("STOP_FULL", "Pump stopped at the high-level limit.");
-      persistDay();
+      persistDay(false);
       say("Pump stopped: tank full");
-    }
-    else if (now - pumpOnSince > DRY_GRACE_MS && now - lastFlowMs > DRY_GRACE_MS) {
-      pumpSet(false);
-      fault = F_DRY;
-      addEvent("STOP_NO_FLOW", "Pump stopped because no flow pulses arrived.");
-      say("Pump stopped: no flow");
     }
     else if (now - pumpOnSince > MAX_RUN_MS) {
       pumpSet(false);
       fault = F_TIMEOUT;
       addEvent("STOP_TIMEOUT", "Pump stopped at maximum run time.");
       say("Pump stopped: max run time");
+    }
+    else {
+      unsigned long graceMs = (unsigned long)max(10, cfg.fillGrace) * 1000UL;
+      if (now - fillCheckStartMs >= graceMs) {
+        float deltaVol = lastVol - fillCheckStartVol;
+        float deltaOut = dayOutletL - fillCheckStartOutlet;
+        float estInflow = deltaVol + deltaOut;
+        float minCredible = max(0.2f, cfg.cap * 0.005f);
+        if (estInflow < minCredible) {
+          pumpSet(false);
+          fault = F_FILL_FAIL;
+          addEvent("STOP_FILL_FAIL", "Possible Filling Failure: no credible inflow response.");
+          say("Pump stopped: possible filling failure");
+        }
+        else {
+          fillCheckStartMs = now;
+          fillCheckStartVol = lastVol;
+          fillCheckStartOutlet = dayOutletL;
+        }
+      }
     }
     return;
   }
@@ -418,12 +439,12 @@ void controlTask() {
 
 // ---------- Local display + buzzer ----------
 const char* alertText() {
-  if (fault == F_DRY) return "FAULT: No flow - sump empty or pump/pipe blocked";
+  if (fault == F_FILL_FAIL) return "FAULT: Possible Filling Failure - check sump, pump or plumbing";
   if (fault == F_TIMEOUT) return "FAULT: Pump ran too long without filling";
   if (sensorFault) return "FAULT: Level sensor reading invalid";
   if (levelPct >= HIGH_PCT) return "Tank full";
-  if (nightActive) return "Night check running - pump paused";
-  if (consumption() > baseline()) return "Abnormal consumption: above expected baseline, investigate";
+  if (nightActive) return "Leak investigation running - pump paused";
+  if (consumption() > baseline()) return "Abnormal withdrawal: above expected baseline, investigate";
   return "System normal";
 }
 
@@ -434,7 +455,7 @@ void localTask() {
   char a[20], b[20];
   if (levelPct < 0) snprintf(a, 20, "Lvl --%%  P:%s", pumpOn ? "ON" : "OFF");
   else snprintf(a, 20, "Lvl %3.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
-  if (fault == F_DRY) snprintf(b, 20, "NO FLOW FAULT");
+  if (fault == F_FILL_FAIL) snprintf(b, 20, "FILL FAIL FAULT");
   else if (fault == F_TIMEOUT) snprintf(b, 20, "RUN TIMEOUT");
   else if (sensorFault) snprintf(b, 20, "SENSOR FAULT");
   else snprintf(b, 20, "Use %.0fL %s", consumption(), autoMode ? "AUTO" : "MAN");
@@ -460,13 +481,14 @@ void handleState() {
   portEXIT_CRITICAL(&mux);
   float cons = consumption(), ex = excess();
   int nl = nightActive ? (int)((NIGHT_CHECK_MS - (millis() - nightStartMs)) / 1000) : -1;
+  unsigned long restRem = (!pumpOn && millis() - pumpOffSince < MIN_REST_MS) ? ((MIN_REST_MS - (millis() - pumpOffSince) + 999) / 1000) : 0;
   snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
-"\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, (int)fault, sensorFault, flowLpm, cons, dayOutletL, baseline(), ex,
+"\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
-  cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, distCm, (int)fault,
+  cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
   (unsigned long)cyclesToday, (unsigned long)(millis() / 1000UL));
   corsHeaders();
@@ -491,12 +513,17 @@ void handleCmd() {
       addEvent("STOP_USER", "Pump stopped manually.");
       say("Pump stopped by user");
     }
-    else if (autoMode) say("Switch to Manual first");
     else if (fault != F_NONE) say("Clear the fault first");
     else if (sensorFault || levelPct < 0) say("Sensor invalid: cannot start");
     else if (levelPct >= HIGH_PCT) say("Tank already full");
-    else if (nightActive) say("Night check running");
+    else if (nightActive) say("Leak investigation running");
     else if (millis() - pumpOffSince < MIN_REST_MS) say("Pump resting, wait 30 s");
+    else if (autoMode) {
+      autoOverride = true;
+      pumpSet(true);
+      addEvent("PUMP_START_OVERRIDE", "One-cycle manual override started in Auto mode.");
+      say("Auto: one-cycle override started");
+    }
     else {
       pumpSet(true);
       addEvent("PUMP_START_USER", "Pump started manually.");
@@ -539,7 +566,8 @@ void handleSet() {
   if (server.hasArg("lpcd")) n.lpcd = server.arg("lpcd").toFloat();
   if (server.hasArg("tar")) n.tariff = server.arg("tar").toFloat();
   if (server.hasArg("ppl")) n.ppl = server.arg("ppl").toFloat();
-  if (n.cap <= 0 || n.ppl <= 0 || n.res < 1 || n.lpcd <= 0 || n.tariff < 0 || n.fullCm < MIN_VALID_CM || n.emptyCm < n.fullCm + 5) {
+  if (server.hasArg("fgr")) n.fillGrace = server.arg("fgr").toInt();
+  if (n.cap <= 0 || n.ppl <= 0 || n.res < 1 || n.lpcd <= 0 || n.tariff < 0 || n.fillGrace < 10 || n.fullCm < MIN_VALID_CM || n.emptyCm < n.fullCm + 5) {
     corsHeaders();
     server.send(200, "text/plain", "Rejected: check values (FULL distance must be >= 21 cm and less than EMPTY)");
     return;
