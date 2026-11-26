@@ -1,0 +1,633 @@
+// JalSaathi - Water Accounting Controller (ESP32)
+// Single file. Own Wi-Fi hotspot (no router needed): SSID JalSaathi / pass 12345678 -> http://192.168.4.1
+// Library needed: "LiquidCrystal I2C". WebServer/WiFi/Preferences come with the ESP32 core.
+// The dashboard (index_html.h) is generated from /frontend by tools/build_ui_header.py - do not edit it by hand.
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <LiquidCrystal_I2C.h>
+
+#include "index_html.h"
+
+// ---------- Pins ----------
+#define TRIG_PIN        5
+#define ECHO_PIN        18   // via 5V->3.3V divider
+#define FLOW_PIN        34   // input-only pin: needs external 10k pull-up to 3.3V (+ divider if sensor powered at 5V)
+#define PUMP_RELAY_PIN  27
+#define SOLENOID_RELAY_PIN 26  // unused: held OFF so a connected valve stays closed
+#define BUZZER_PIN      21
+#define SDA_PIN         23
+#define SCL_PIN         22
+const bool RELAY_ACTIVE_LOW = true;      // set false if your relay turns ON with HIGH
+const bool SOLENOID_ACTIVE_LOW = true;
+
+// ---------- Control constants ----------
+const float LOW_PCT = 25, HIGH_PCT = 90;                  // auto start / stop levels
+const unsigned long MIN_REST_MS = 30000;                  // pump rest time between runs
+const unsigned long DRY_GRACE_MS = 8000;                  // pump ON this long with no flow pulses -> dry-run fault
+const unsigned long MAX_RUN_MS = 10UL * 60000;            // longest allowed continuous run
+const float MIN_VALID_CM = 21;                            // JSN-SR04T blind zone
+const unsigned long NIGHT_CHECK_MS = 180000;              // demo: 3 min. Real use: 3 h scheduled by RTC/NTP
+const float NIGHT_DROP_PCT = 5;                           // idle drop above this (% of tank) = suspected leak
+
+// ---------- Settings (editable on the web page, stored in flash) ----------
+struct Cfg {
+  float cap=20, emptyCm=50, fullCm=25, lpcd=135, tariff=30, ppl=450;
+  int res=4;
+} cfg;
+
+Preferences prefs;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+WebServer server(80);
+
+// ---------- State ----------
+enum Fault {
+  F_NONE, F_DRY, F_TIMEOUT
+};
+Fault fault = F_NONE;
+
+bool pumpOn = false, autoMode = true, sensorFault = false;
+unsigned long pumpOnSince = 0, pumpOffSince = 0, lastFlowMs = 0;
+volatile uint32_t pulses = 0;
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t lastPulses = 0;
+
+float flowLpm = 0;
+
+float distBuf[5];
+int distN = 0, distIdx = 0, badReads = 0;
+
+float distCm = 0, levelPct = -1;
+
+float lastVol = 0;   // last valid stored volume (litres), keeps accounting stable during a sensor fault
+
+bool dayInit = false;
+unsigned long dayStartMs = 0;
+
+float dayStartVol = 0, dayPumped = 0;
+int overflowStops = 0;
+uint32_t runSecondsToday = 0, cyclesToday = 0;
+
+bool abnormalRecorded = false;
+unsigned long lastPersistMs = 0, lastHistoryMs = 0;
+
+float historyPumpedBase = 0;
+
+struct EventRecord {
+  uint32_t t;
+  char code[24];
+  char text[112];
+} eventRing[50];
+uint8_t eventCount = 0, eventNext = 0;
+
+struct HistoryRecord {
+  float level, flow, pumped;
+} historyRing[120];
+uint8_t historyCount = 0, historyNext = 0;
+
+bool nightActive = false;
+unsigned long nightStartMs = 0;
+
+float nightStartPct = 0;
+char nightMsg[90] = "Not run yet";
+char lastMsg[60] = "";
+
+void IRAM_ATTR onPulse() {
+  portENTER_CRITICAL_ISR(&mux);
+  pulses++;
+  portEXIT_CRITICAL_ISR(&mux);
+}
+
+// ---------- Helpers ----------
+void say(const char* m) {
+  strncpy(lastMsg, m, sizeof(lastMsg) - 1);
+  lastMsg[sizeof(lastMsg) - 1] = 0;
+}
+
+void addEvent(const char* code, const char* text) {
+  EventRecord &e = eventRing[eventNext];
+  e.t = millis() / 1000UL;
+  strncpy(e.code, code, sizeof(e.code) - 1);
+  e.code[sizeof(e.code) - 1] = 0;
+  strncpy(e.text, text, sizeof(e.text) - 1);
+  e.text[sizeof(e.text) - 1] = 0;
+  eventNext = (eventNext + 1) % 50;
+  if (eventCount < 50) eventCount++;
+}
+
+void persistDay();
+
+void relayWrite(int pin, bool on) {
+  digitalWrite(pin, on ? (RELAY_ACTIVE_LOW ? LOW : HIGH) : (RELAY_ACTIVE_LOW ? HIGH : LOW));
+}
+
+float volNow() {
+  return lastVol;
+}
+
+void pumpSet(bool on) {
+  if (on == pumpOn) return;
+  pumpOn = on;
+  relayWrite(PUMP_RELAY_PIN, on);
+  if (on) {
+    pumpOnSince = millis();
+    lastFlowMs = millis();
+    cyclesToday++;
+  }
+  else {
+    runSecondsToday += (millis() - pumpOnSince) / 1000UL;
+    pumpOffSince = millis();
+    persistDay();
+  }
+}
+
+void loadCfg() {
+  prefs.begin("js", false);
+  cfg.cap = prefs.getFloat("cap", cfg.cap);
+  cfg.emptyCm = prefs.getFloat("emp", cfg.emptyCm);
+  cfg.fullCm = prefs.getFloat("ful", cfg.fullCm);
+  cfg.lpcd = prefs.getFloat("lpcd", cfg.lpcd);
+  cfg.tariff = prefs.getFloat("tar", cfg.tariff);
+  cfg.ppl = prefs.getFloat("ppl", cfg.ppl);
+  cfg.res = prefs.getInt("res", cfg.res);
+  dayPumped = prefs.getFloat("dp", 0);
+  overflowStops = prefs.getInt("ovf", 0);
+  cyclesToday = prefs.getUInt("cyc", 0);
+  runSecondsToday = prefs.getUInt("run", 0);
+  dayStartVol = prefs.getFloat("dsv", 0);
+  uint32_t elapsed = prefs.getUInt("elapsed", 0);
+  abnormalRecorded = prefs.getBool("abn", false);
+  dayInit = prefs.getBool("init", false);
+  dayStartMs = millis() - (unsigned long)elapsed * 1000UL;
+}
+
+void saveCfg() {
+  prefs.putFloat("cap", cfg.cap);
+  prefs.putFloat("emp", cfg.emptyCm);
+  prefs.putFloat("ful", cfg.fullCm);
+  prefs.putFloat("lpcd", cfg.lpcd);
+  prefs.putFloat("tar", cfg.tariff);
+  prefs.putFloat("ppl", cfg.ppl);
+  prefs.putInt("res", cfg.res);
+}
+
+void persistDay() {
+  if (!dayInit) return;
+  prefs.putFloat("dp", dayPumped);
+  prefs.putInt("ovf", overflowStops);
+  prefs.putUInt("cyc", cyclesToday);
+  prefs.putUInt("run", runSecondsToday);
+  prefs.putFloat("dsv", dayStartVol);
+  prefs.putUInt("elapsed", (millis() - dayStartMs) / 1000UL);
+  prefs.putBool("abn", abnormalRecorded);
+  prefs.putBool("init", true);
+  lastPersistMs = millis();
+}
+
+// ---------- Sensors ----------
+float readCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(3);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(15);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long d = pulseIn(ECHO_PIN, HIGH, 30000);
+// max 30 ms block, only every 300 ms
+  return d == 0 ? -1 : d * 0.0343f / 2.0f;
+}
+
+float median5() {
+  float t[5];
+  int n = distN;
+  for (int i = 0; i < n; i++) t[i] = distBuf[i];
+  for (int i = 1; i < n; i++) {
+    float k = t[i];
+    int j = i - 1;
+    while (j >= 0 && t[j] > k) {
+      t[j + 1] = t[j];
+      j--;
+    }
+    t[j + 1] = k;
+  }
+  return t[n / 2];
+}
+
+void updateLevel() {
+  levelPct = constrain((cfg.emptyCm - distCm) / (cfg.emptyCm - cfg.fullCm) * 100.0f, 0.0f, 100.0f);
+  lastVol = levelPct / 100.0f * cfg.cap;
+}
+
+void sensorTask() {
+  static unsigned long last = 0;
+  if (millis() - last < 300) return;
+  last = millis();
+  float c = readCm();
+  if (c >= MIN_VALID_CM && c <= cfg.emptyCm + 10) {
+    bool wasFault = sensorFault;
+    badReads = 0;
+    sensorFault = false;
+    if (wasFault) addEvent("SENSOR_OK", "Level sensor readings are valid again.");
+    distBuf[distIdx] = c;
+    distIdx = (distIdx + 1) % 5;
+    if (distN < 5) distN++;
+  }
+  else if (++badReads >= 5) {
+    if (!sensorFault) addEvent("SENSOR_FAULT", "Level sensor reading is invalid.");
+    sensorFault = true;
+    distN = 0;
+    distIdx = 0;
+    levelPct = -1;
+    distCm = 0;
+  }
+  if (!sensorFault && distN >= 3) {
+    distCm = median5();
+    updateLevel();
+  }
+}
+
+void flowTask() {
+  static unsigned long last = 0, last1s = 0;
+  unsigned long now = millis();
+  if (now - last < 100) return;
+  last = now;
+  portENTER_CRITICAL(&mux);
+  uint32_t p = pulses;
+  portEXIT_CRITICAL(&mux);
+  uint32_t d = p - lastPulses;
+  lastPulses = p;
+  if (d > 0) {
+    lastFlowMs = now;
+    if (pumpOn) dayPumped += d / cfg.ppl;
+  }
+  static uint32_t acc = 0;
+  acc += d;
+  if (now - last1s >= 1000) {
+    flowLpm = acc / cfg.ppl * 60.0f * 1000.0f / (now - last1s);
+    acc = 0;
+    last1s = now;
+  }
+}
+
+// ---------- Accounting ----------
+void resetDayTotals() {
+  dayInit = levelPct >= 0;
+  dayStartMs = millis();
+  dayStartVol = lastVol;
+  dayPumped = 0;
+  historyPumpedBase = 0;
+  overflowStops = 0;
+  cyclesToday = 0;
+  runSecondsToday = 0;
+  abnormalRecorded = false;
+  persistDay();
+}
+
+void dayTask() {
+  if (levelPct < 0) return;
+  if (!dayInit || millis() - dayStartMs > 86400000UL) resetDayTotals();
+}
+
+float consumption() {
+  if (!dayInit) return 0;
+  float c = dayPumped - (volNow() - dayStartVol);
+  return c < 0 ? 0 : c;
+}
+
+float baseline() {
+  return cfg.res * cfg.lpcd;
+}
+
+float excess() {
+  float e = consumption() - baseline();
+  return e < 0 ? 0 : e;
+}
+
+void accountingTask() {
+  if (dayInit && !abnormalRecorded && consumption() > baseline()) {
+    abnormalRecorded = true;
+    addEvent("ABNORMAL_CROSSED", "Abnormal consumption crossed the expected baseline.");
+  }
+  if (dayInit && millis() - lastPersistMs >= 300000UL) persistDay();
+}
+
+void historyTask() {
+  if (millis() - lastHistoryMs < 30000UL) return;
+  lastHistoryMs = millis();
+  HistoryRecord &h = historyRing[historyNext];
+  h.level = levelPct;
+  h.flow = flowLpm;
+  h.pumped = max(0.0f, dayPumped - historyPumpedBase);
+  historyPumpedBase = dayPumped;
+  historyNext = (historyNext + 1) % 120;
+  if (historyCount < 120) historyCount++;
+}
+
+// ---------- Night check (suspected level drop only) ----------
+void nightTask() {
+  if (!nightActive) return;
+  if (sensorFault || levelPct < 10) {
+    nightActive = false;
+    strcpy(nightMsg, "Check cancelled: sensor fault or low level");
+    addEvent("NIGHT_RESULT", nightMsg);
+    return;
+  }
+  if (millis() - nightStartMs >= NIGHT_CHECK_MS) {
+    nightActive = false;
+    float dropPct = nightStartPct - levelPct, dropL = dropPct / 100.0f * cfg.cap;
+    if (dropPct > NIGHT_DROP_PCT) snprintf(nightMsg, sizeof(nightMsg), "Suspected leak: level fell %.1f L while pump idle. Investigate.", dropL);
+    else strcpy(nightMsg, "No unusual level drop while idle");
+    addEvent("NIGHT_RESULT", nightMsg);
+  }
+}
+
+// ---------- Pump control ----------
+void controlTask() {
+  unsigned long now = millis();
+  if (pumpOn) {
+    if (sensorFault || levelPct < 0) {
+      pumpSet(false);
+      addEvent("STOP_SENSOR", "Pump stopped because the level sensor is unavailable.");
+      say("Pump stopped: sensor fault");
+    }
+    else if (levelPct >= HIGH_PCT) {
+      overflowStops++;
+      pumpSet(false);
+      addEvent("STOP_FULL", "Pump stopped at the high-level limit.");
+      persistDay();
+      say("Pump stopped: tank full");
+    }
+    else if (now - pumpOnSince > DRY_GRACE_MS && now - lastFlowMs > DRY_GRACE_MS) {
+      pumpSet(false);
+      fault = F_DRY;
+      addEvent("STOP_NO_FLOW", "Pump stopped because no flow pulses arrived.");
+      say("Pump stopped: no flow");
+    }
+    else if (now - pumpOnSince > MAX_RUN_MS) {
+      pumpSet(false);
+      fault = F_TIMEOUT;
+      addEvent("STOP_TIMEOUT", "Pump stopped at maximum run time.");
+      say("Pump stopped: max run time");
+    }
+    return;
+  }
+  if (autoMode && fault == F_NONE && !sensorFault && levelPct >= 0 && !nightActive &&
+  levelPct <= LOW_PCT && now - pumpOffSince >= MIN_REST_MS) {
+    pumpSet(true);
+    addEvent("PUMP_START_AUTO", "Automatic mode started the pump.");
+    say("Auto: pump started");
+  }
+}
+
+// ---------- Local display + buzzer ----------
+const char* alertText() {
+  if (fault == F_DRY) return "FAULT: No flow - sump empty or pump/pipe blocked";
+  if (fault == F_TIMEOUT) return "FAULT: Pump ran too long without filling";
+  if (sensorFault) return "FAULT: Level sensor reading invalid";
+  if (levelPct >= HIGH_PCT) return "Tank full";
+  if (nightActive) return "Night check running - pump paused";
+  if (consumption() > baseline()) return "Abnormal consumption: above expected baseline, investigate";
+  return "System normal";
+}
+
+void localTask() {
+  static unsigned long last = 0;
+  if (millis() - last < 1000) return;
+  last = millis();
+  char a[20], b[20];
+  if (levelPct < 0) snprintf(a, 20, "Lvl --%%  P:%s", pumpOn ? "ON" : "OFF");
+  else snprintf(a, 20, "Lvl %3.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
+  if (fault == F_DRY) snprintf(b, 20, "NO FLOW FAULT");
+  else if (fault == F_TIMEOUT) snprintf(b, 20, "RUN TIMEOUT");
+  else if (sensorFault) snprintf(b, 20, "SENSOR FAULT");
+  else snprintf(b, 20, "Use %.0fL %s", consumption(), autoMode ? "AUTO" : "MAN");
+  lcd.setCursor(0, 0);
+  lcd.printf("%-16s", a);
+  lcd.setCursor(0, 1);
+  lcd.printf("%-16s", b);
+  bool alarm = fault != F_NONE || sensorFault;
+  digitalWrite(BUZZER_PIN, alarm && (millis() % 1500 < 150) ? HIGH : LOW);
+}
+
+// ---------- Web ----------
+void corsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
+}
+
+void handleState() {
+  static char b[1200];
+  uint32_t totalPulse;
+  portENTER_CRITICAL(&mux);
+  totalPulse = pulses;
+  portEXIT_CRITICAL(&mux);
+  float cons = consumption(), ex = excess();
+  int nl = nightActive ? (int)((NIGHT_CHECK_MS - (millis() - nightStartMs)) / 1000) : -1;
+  snprintf(b, sizeof(b),
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
+"\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu,\"pumped\":%.1f}"  ,
+  levelPct, cfg.cap, pumpOn, autoMode, (int)fault, sensorFault, flowLpm, cons, baseline(), ex,
+  cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
+  cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, distCm, (int)fault,
+  (unsigned long)totalPulse, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
+  (unsigned long)cyclesToday, (unsigned long)(millis() / 1000UL), dayPumped);
+  corsHeaders();
+  server.send(200, "application/json", b);
+}
+
+void handleCmd() {
+  String a = server.arg("a");
+  if (a == "auto") {
+    autoMode = true;
+    addEvent("MODE_AUTO", "Automatic pump mode enabled.");
+    say("Auto mode");
+  }
+  else if (a == "manual") {
+    autoMode = false;
+    addEvent("MODE_MANUAL", "Manual pump mode enabled.");
+    say("Manual mode");
+  }
+  else if (a == "pump") {
+    if (pumpOn) {
+      pumpSet(false);
+      addEvent("STOP_USER", "Pump stopped manually.");
+      say("Pump stopped by user");
+    }
+    else if (autoMode) say("Switch to Manual first");
+    else if (fault != F_NONE) say("Clear the fault first");
+    else if (sensorFault || levelPct < 0) say("Sensor invalid: cannot start");
+    else if (levelPct >= HIGH_PCT) say("Tank already full");
+    else if (nightActive) say("Night check running");
+    else if (millis() - pumpOffSince < MIN_REST_MS) say("Pump resting, wait 30 s");
+    else {
+      pumpSet(true);
+      addEvent("PUMP_START_USER", "Pump started manually.");
+      say("Pump started by user");
+    }
+  }
+  else if (a == "clear") {
+    if (fault != F_NONE) {
+      fault = F_NONE;
+      addEvent("FAULT_CLEARED", "Pump fault cleared.");
+      say("Fault cleared");
+    }
+    else say("No fault to clear");
+  }
+  else if (a == "resetday") {
+    resetDayTotals();
+    addEvent("DAY_RESET", "Daily accounting window reset.");
+    say("Today's totals reset");
+  }
+  else if (a == "night") {
+    if (pumpOn || sensorFault || levelPct < 30) say("Need idle pump, valid sensor, level above 30%");
+    else {
+      nightActive = true;
+      nightStartMs = millis();
+      nightStartPct = levelPct;
+      addEvent("NIGHT_START", "Night check started while pump idle.");
+      say("Night check started");
+    }
+  }
+  corsHeaders();
+  server.send(200, "text/plain", "ok");
+}
+
+void handleSet() {
+  Cfg n = cfg;
+  if (server.hasArg("cap")) n.cap = server.arg("cap").toFloat();
+  if (server.hasArg("emp")) n.emptyCm = server.arg("emp").toFloat();
+  if (server.hasArg("ful")) n.fullCm = server.arg("ful").toFloat();
+  if (server.hasArg("res")) n.res = server.arg("res").toInt();
+  if (server.hasArg("lpcd")) n.lpcd = server.arg("lpcd").toFloat();
+  if (server.hasArg("tar")) n.tariff = server.arg("tar").toFloat();
+  if (server.hasArg("ppl")) n.ppl = server.arg("ppl").toFloat();
+  if (n.cap <= 0 || n.ppl <= 0 || n.res < 1 || n.lpcd <= 0 || n.tariff < 0 || n.fullCm < MIN_VALID_CM || n.emptyCm < n.fullCm + 5) {
+    corsHeaders();
+    server.send(200, "text/plain", "Rejected: check values (FULL distance must be >= 21 cm and less than EMPTY)");
+    return;
+  }
+  bool accountingCalibrationChanged = n.cap != cfg.cap || n.emptyCm != cfg.emptyCm || n.fullCm != cfg.fullCm;
+  cfg = n;
+  saveCfg();
+  if (accountingCalibrationChanged) {
+    if (distN >= 3) updateLevel();   // re-scale level with the new calibration before re-basing the day
+    resetDayTotals();
+    say("Saved. Tank calibration changed; daily totals restarted.");
+  }
+  else say("Settings saved");
+  addEvent("CONFIG_SAVED", "Controller settings saved.");
+  corsHeaders();
+  server.send(200, "text/plain", "Saved");
+}
+
+void handleEvents() {
+  static char out[9000];
+  size_t used = 0;
+  out[used++] = '[';
+  out[used] = 0;
+  uint8_t first = (eventNext + 50 - eventCount) % 50;
+  for (uint8_t i = 0; i < eventCount; i++) {
+    EventRecord &e = eventRing[(first + i) % 50];
+    int n = snprintf(out + used, sizeof(out) - used, "%s{\"t\":%lu,\"code\":\"%s\",\"text\":\"%s\"}", i ? "," : "", (unsigned long)e.t, e.code, e.text);
+    if (n < 0 || (size_t)n >= sizeof(out) - used) break;
+    used += n;
+  }
+  out[used] = 0;
+  strncat(out, "]", sizeof(out) - used - 1);
+  corsHeaders();
+  server.send(200, "application/json", out);
+}
+
+void handleHistory() {
+  static char out[6000];
+  size_t used = snprintf(out, sizeof(out), "{\"interval_s\":30,\"n\":%u,\"lvl\":[", historyCount);
+  uint8_t first = (historyNext + 120 - historyCount) % 120;
+  for (uint8_t i = 0; i < historyCount; i++) {
+    int n = snprintf(out + used, sizeof(out) - used, "%s%.1f", i ? "," : "", historyRing[(first + i) % 120].level);
+    if (n < 0 || (size_t)n >= sizeof(out) - used) break;
+    used += n;
+  }
+  used += snprintf(out + used, sizeof(out) - used, "],\"flow\":[");
+  for (uint8_t i = 0; i < historyCount; i++) {
+    int n = snprintf(out + used, sizeof(out) - used, "%s%.2f", i ? "," : "", historyRing[(first + i) % 120].flow);
+    if (n < 0 || (size_t)n >= sizeof(out) - used) break;
+    used += n;
+  }
+  used += snprintf(out + used, sizeof(out) - used, "],\"pumped\":[");
+  for (uint8_t i = 0; i < historyCount; i++) {
+    int n = snprintf(out + used, sizeof(out) - used, "%s%.2f", i ? "," : "", historyRing[(first + i) % 120].pumped);
+    if (n < 0 || (size_t)n >= sizeof(out) - used) break;
+    used += n;
+  }
+  snprintf(out + used, sizeof(out) - used, "]}");
+  corsHeaders();
+  server.send(200, "application/json", out);
+}
+
+void handleOptions() {
+  corsHeaders();
+  server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.send(204, "text/plain", "");
+}
+
+void setup() {
+  relayWrite(PUMP_RELAY_PIN, false);
+  pinMode(PUMP_RELAY_PIN, OUTPUT);
+  relayWrite(PUMP_RELAY_PIN, false);
+  digitalWrite(SOLENOID_RELAY_PIN, SOLENOID_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(SOLENOID_RELAY_PIN, OUTPUT);
+  digitalWrite(SOLENOID_RELAY_PIN, SOLENOID_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(FLOW_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), onPulse, FALLING);
+  loadCfg();
+  historyPumpedBase = dayPumped;
+  Wire.begin(SDA_PIN, SCL_PIN);
+  lcd.init();
+  lcd.backlight();
+  lcd.print("JalSaathi");
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("JalSaathi", "12345678");
+  WiFi.setSleep(false);
+  server.on("/", []() {
+    corsHeaders(); server.sendHeader("Content-Encoding", "gzip"); server.send_P(200, "text/html", (PGM_P)JALSAATHI_UI_GZIP, JALSAATHI_UI_GZIP_SIZE);
+  }
+  );
+  server.on("/api/state", HTTP_GET, handleState);
+  server.on("/api/cmd", HTTP_GET, handleCmd);
+  server.on("/api/set", HTTP_GET, handleSet);
+  server.on("/api/events", HTTP_GET, handleEvents);
+  server.on("/api/history", HTTP_GET, handleHistory);
+  server.on("/api/state", HTTP_OPTIONS, handleOptions);
+  server.on("/api/cmd", HTTP_OPTIONS, handleOptions);
+  server.on("/api/set", HTTP_OPTIONS, handleOptions);
+  server.on("/api/events", HTTP_OPTIONS, handleOptions);
+  server.on("/api/history", HTTP_OPTIONS, handleOptions);
+  server.onNotFound([]() {
+    corsHeaders(); server.send(404, "text/plain", "Not found");
+  }
+  );
+  server.begin();
+  pumpOffSince = millis() - MIN_REST_MS;
+  lcd.setCursor(0, 1);
+  lcd.print("192.168.4.1");
+}
+
+void loop() {
+  server.handleClient();
+  sensorTask();
+  flowTask();
+  dayTask();
+  nightTask();
+  controlTask();
+  accountingTask();
+  historyTask();
+  localTask();
+}

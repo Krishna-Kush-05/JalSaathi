@@ -1,0 +1,6 @@
+# Render Static Site: serves the dashboard in demo mode (no build step).
+services:
+  - type: web
+    name: jalsaathi
+    runtime: static
+    staticPublishPath: ./frontend
