@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-6-MQTT` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-7-UI-INTEGRATION` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -119,6 +119,23 @@
 | **Verification** | `python tools/build_ui_header.py`, `node --check` on JS files, Python verification of `ENABLE_MQTT 0`, no hardcoded broker credentials, no MQTT command subscriptions, and `wss://` + view-only enforcement in `app.js`. |
 | **Limitations** | Live TLS/WSS broker connection not tested without an external MQTT broker and ESP32 hardware. |
 | **Git checkpoint** | Tag `PHASE-6-MQTT` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 7 — Frontend, Demo and Final Integration
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 7 — Frontend, Demo and Final Integration |
+| **Status** | PASS |
+| **Date** | 2026-11-27 |
+| **Files changed** | `frontend/index.html`, `frontend/js/app.js`, `frontend/js/pages.js`, `frontend/js/demo.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Updated Overview with Demo/Live/MQTT mode identification, solenoid state & Open/Close, Leak Investigation & Abort, Mute Alarm, Network/NTP/LED status, and clear disabled-action reasons; updated Alerts & Reports with final outlet-sensor & two-phase leak terminology; added filling-response grace, valve type/polarity, buzzer type, scheduled leak toggle, Wi-Fi AP+STA setup, and Hosted MQTT (read-only) setup in Settings; rewrote `demo.js` to simulate outlet flow while pump OFF, tank-side leak, downstream abnormal withdrawal, filling failure, sensor fault, abnormal withdrawal, and overflow; regenerated and verified `index_html.h`. |
+| **Reason** | Align dashboard, reports, settings, and demo simulator with the upgraded firmware and hardware architecture. |
+| **Verification** | `python tools/build_ui_header.py`, `node --check` on `app.js`/`pages.js`/`demo.js`, Node.js integration test of all 7 demo scenarios and `/api/cmd` transitions, `index_html.h` gzip decompression & `DEVICE` mode check. |
+| **Limitations** | Firmware `.ino` not compiled with ESP32 toolchain (`arduino-cli` not in PATH); physical ESP32 hardware not connected. |
+| **Git checkpoint** | Tag `PHASE-7-UI-INTEGRATION` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---

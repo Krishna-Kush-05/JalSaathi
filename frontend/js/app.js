@@ -119,11 +119,20 @@
     if (s.lvl >= 90) {
       return { severity: 'ok', title: 'Tank full', detail: 'Overhead tank is at ' + Math.round(s.lvl) + '% capacity; auto-fill is paused.' };
     }
-    if (s.night >= 0) {
-      return { severity: 'info', title: 'Night check running', detail: 'Monitoring tank drop with pump off (' + s.night + ' s remaining).' };
+    if (s.lphase === 1) {
+      return { severity: 'warn', title: 'Leak Investigation — Phase 1 (Valve Closed)', detail: 'Observing tank level with solenoid closed (' + Math.max(0, s.night) + ' s remaining).' };
+    }
+    if (s.lphase === 2) {
+      return { severity: 'warn', title: 'Leak Investigation — Phase 2 (Valve Open)', detail: 'Stop all intentional tap use; observing outlet flow (' + Math.max(0, s.night) + ' s remaining).' };
+    }
+    if (s.valve === 0) {
+      return { severity: 'warn', title: 'Solenoid valve closed', detail: 'Distribution line is isolated. Open solenoid to restore water supply.' };
+    }
+    if (s.lsus === 1) {
+      return { severity: 'warn', title: 'Suspected leakage / abnormal withdrawal', detail: s.nres || 'Inspect plumbing and taps.' };
     }
     if (s.exc > 0) {
-      return { severity: 'warn', title: 'Abnormal consumption', detail: Math.round(s.exc) + ' L above today\'s ' + Math.round(s.base) + ' L baseline. Review usage or run a night check.' };
+      return { severity: 'warn', title: 'Abnormal withdrawal', detail: Math.round(s.exc) + ' L above today\'s ' + Math.round(s.base) + ' L expected baseline.' };
     }
     return { severity: 'ok', title: 'System normal', detail: 'Tank level, flow, and consumption are within expected limits.' };
   };
@@ -431,8 +440,9 @@
         '</section>';
       }
 
+      const modeBadge = JS.isDemo() ? 'Demo Simulator' : JS.isMqtt() ? 'Hosted View-Only (MQTT)' : 'Live Device Mode';
       root.innerHTML = '<div class="page">' +
-        '<div class="page-head"><h1>Overview</h1><span class="muted">24-hour window since boot or reset</span></div>' +
+        '<div class="page-head"><h1>Overview</h1><span class="muted" data-bind="win-lbl">' + modeBadge + '</span></div>' +
         demoHtml +
         '<section class="card hero-grid">' +
           '<div class="tank-box">' + tankSVG() + '</div>' +
@@ -443,8 +453,11 @@
             '</div>' +
             '<div class="hero-stats">' +
               '<div><span class="muted">Stored: </span><strong class="num" data-bind="stored">—</strong></div>' +
-              '<div><span class="muted">Flow: </span><strong class="num" data-bind="flow">—</strong></div>' +
+              '<div><span class="muted">Outlet flow: </span><strong class="num" data-bind="flow">—</strong></div>' +
               '<div><span class="muted">Mode: </span><strong data-bind="mode">—</strong></div>' +
+              '<div><span class="muted">Solenoid: </span><strong data-bind="valve">—</strong></div>' +
+              '<div><span class="muted">Network: </span><strong data-bind="net">—</strong></div>' +
+              '<div><span class="muted">Status LED: </span><strong data-bind="led">—</strong></div>' +
             '</div>' +
             '<div class="banner" data-bind="status-banner">' +
               '<div><strong data-bind="st-title">Connecting</strong><div class="muted" data-bind="st-detail">Waiting for controller data.</div></div>' +
@@ -452,39 +465,42 @@
           '</div>' +
         '</section>' +
         '<section class="kpi-grid">' +
-          '<div class="card kpi-card"><div class="muted">Water consumption today</div><div class="kpi-val num" data-bind="cons">—</div><div class="progress-track"><div class="progress-fill" data-bind="cons-bar" style="width:0%"></div></div><div class="muted" data-bind="base-lbl">of — L baseline</div></div>' +
-          '<div class="card kpi-card"><div class="muted">Abnormal consumption</div><div class="kpi-val num" data-bind="exc">—</div><div class="muted">Above expected baseline</div></div>' +
-          '<div class="card kpi-card"><div class="muted">Estimated Consumption Cost</div><div class="kpi-val num" data-bind="cc">—</div><div class="muted" data-bind="tar-lbl">Based on tariff</div></div>' +
-          '<div class="card kpi-card"><div class="muted">Estimated Excess Consumption Cost</div><div class="kpi-val num" data-bind="ce">—</div><div class="muted">Water loss is not measured.</div></div>' +
+          '<div class="card kpi-card"><div class="muted">Metered outlet withdrawal</div><div class="kpi-val num" data-bind="cons">—</div><div class="progress-track"><div class="progress-fill" data-bind="cons-bar" style="width:0%"></div></div><div class="muted" data-bind="base-lbl">of — L expected baseline</div></div>' +
+          '<div class="card kpi-card"><div class="muted">Abnormal withdrawal</div><div class="kpi-val num" data-bind="exc">—</div><div class="muted">Above expected baseline</div></div>' +
+          '<div class="card kpi-card"><div class="muted">Estimated Water Cost</div><div class="kpi-val num" data-bind="cc">—</div><div class="muted" data-bind="tar-lbl">Based on tariff</div></div>' +
+          '<div class="card kpi-card"><div class="muted">Estimated Excess Cost</div><div class="kpi-val num" data-bind="ce">—</div><div class="muted">Included in metered outlet total</div></div>' +
           '<div class="card kpi-card"><div class="muted">Overflows prevented</div><div class="kpi-val num" data-bind="ovf">—</div><div class="muted">Auto-stop at 90%</div></div>' +
         '</section>' +
         '<section class="two-col">' +
           '<div class="card ctrl-stack">' +
-            '<div class="card-head"><h2>Pump &amp; Check Controls</h2></div>' +
+            '<div class="card-head"><h2>Pump, Valve &amp; Leak Controls</h2></div>' +
             '<div class="segmented" role="group" aria-label="Pump mode">' +
               '<button type="button" id="btn-auto">Auto</button>' +
               '<button type="button" id="btn-manual">Manual</button>' +
             '</div>' +
             '<div class="ctrl-row">' +
               '<button type="button" class="btn btn-primary" id="btn-pump">Start pump</button>' +
+              '<button type="button" class="btn" id="btn-valve">Close solenoid</button>' +
+              '<button type="button" class="btn" id="btn-night">Run leak investigation</button>' +
+              '<button type="button" class="btn" id="btn-abort" hidden>Abort investigation</button>' +
+              '<button type="button" class="btn" id="btn-mute">Mute alarm</button>' +
               '<button type="button" class="btn" id="btn-clear">Clear fault</button>' +
-              '<button type="button" class="btn" id="btn-night">Run night check</button>' +
               '<button type="button" class="btn btn-ghost" id="btn-reset">Reset today\'s totals</button>' +
             '</div>' +
             '<div class="ctrl-hint" data-bind="ctrl-hint"></div>' +
             '<div class="muted" data-bind="night-info"></div>' +
           '</div>' +
           '<div class="card" id="ov-chart-card">' +
-            '<div class="card-head"><h2>Level &amp; flow (last hour)</h2><span class="muted">30 s samples</span></div>' +
+            '<div class="card-head"><h2>Level &amp; outlet flow (last hour)</h2><span class="muted">30 s samples</span></div>' +
             '<div id="ov-chart"></div>' +
           '</div>' +
         '</section>' +
         '<section class="card">' +
           '<div class="card-head"><h2>Why JalSaathi</h2></div>' +
           '<div class="why-grid">' +
-            '<div class="why-item"><h3>Beyond a pump switch</h3><p class="muted">A plain pump controller only switches the pump on and off.</p></div>' +
-            '<div class="why-item"><h3>True building usage</h3><p class="muted">JalSaathi records how much water the building actually uses.</p></div>' +
-            '<div class="why-item"><h3>Actionable rupee impact</h3><p class="muted">It highlights abnormal usage and the rupee impact so a committee can act.</p></div>' +
+            '<div class="why-item"><h3>Beyond a pump switch</h3><p class="muted">A plain pump controller only switches the pump on and off without tracking building water use.</p></div>' +
+            '<div class="why-item"><h3>Metered outlet withdrawal</h3><p class="muted">YF-S201 at the tank outlet measures actual water leaving the tank whether the pump is ON or OFF.</p></div>' +
+            '<div class="why-item"><h3>Controlled leak isolation</h3><p class="muted">A two-phase solenoid test separates pre-valve tank-side drops from downstream withdrawal.</p></div>' +
           '</div>' +
         '</section>' +
       '</div>';
@@ -502,8 +518,11 @@
       root.querySelector('#btn-auto').onclick = function () { JS.cmd('auto'); };
       root.querySelector('#btn-manual').onclick = function () { JS.cmd('manual'); };
       root.querySelector('#btn-pump').onclick = function () { JS.cmd('pump'); };
-      root.querySelector('#btn-clear').onclick = function () { JS.cmd('clear'); };
+      root.querySelector('#btn-valve').onclick = function () { JS.cmd('valve'); };
       root.querySelector('#btn-night').onclick = function () { JS.cmd('night'); };
+      root.querySelector('#btn-abort').onclick = function () { JS.cmd('leak_abort'); };
+      root.querySelector('#btn-mute').onclick = function () { JS.cmd('mute'); };
+      root.querySelector('#btn-clear').onclick = function () { JS.cmd('clear'); };
       root.querySelector('#btn-reset').onclick = function () {
         document.getElementById('confirm-dialog').showModal();
       };
@@ -533,6 +552,13 @@
       if (b('stored')) b('stored').textContent = unknown ? 'Unavailable' : Math.round((pct / 100) * s.cap) + ' / ' + Math.round(s.cap) + ' L';
       if (b('flow')) b('flow').textContent = h.num(s.flow, 1) + ' L/min';
       if (b('mode')) b('mode').textContent = s.auto ? (s.ovr ? 'Auto (Override)' : 'Auto') : 'Manual';
+      if (b('valve')) b('valve').textContent = s.valve === 0 ? 'CLOSED' : 'OPEN';
+      if (b('net')) b('net').textContent = (s.staOk ? (s.staIp || 'Router OK') : 'AP 192.168.4.1') + (s.ntp ? ' (IST)' : ' (Uptime)');
+      if (b('led')) b('led').textContent = s.led === 'red' ? 'Red (Fault)' : s.led === 'amber' ? 'Amber (Warning)' : s.led === 'green_blink' ? 'Green Blink' : 'Green';
+      if (b('win-lbl')) {
+        const prefix = JS.isDemo() ? 'Demo Simulator' : JS.isMqtt() ? 'Hosted View-Only (MQTT)' : 'Live Device Mode';
+        b('win-lbl').textContent = prefix + ' · ' + (s.ntp && s.time ? 'IST ' + s.time : 'Uptime fallback (no NTP)');
+      }
 
       const pill = b('pump-pill');
       const ptxt = b('pump-txt');
@@ -567,6 +593,9 @@
       const bPump = root.querySelector('#btn-pump');
       const bClear = root.querySelector('#btn-clear');
       const bNight = root.querySelector('#btn-night');
+      const bAbort = root.querySelector('#btn-abort');
+      const bValve = root.querySelector('#btn-valve');
+      const bMute = root.querySelector('#btn-mute');
       const bReset = root.querySelector('#btn-reset');
       if (bAuto && bMan) {
         bAuto.classList.toggle('active', !!s.auto);
@@ -590,20 +619,35 @@
         bPump.disabled = pumpBlocked;
         bPump.title = pumpWhy;
       }
+      if (bValve) {
+        const vBlocked = off || s.lphase > 0;
+        bValve.textContent = s.valve === 0 ? 'Open solenoid' : 'Close solenoid';
+        bValve.disabled = vBlocked;
+        bValve.title = JS.isRemoteViewOnly() ? 'View-only in hosted MQTT mode' : s.lphase > 0 ? 'Leak investigation controls solenoid' : '';
+      }
+      if (bMute) {
+        bMute.textContent = s.mute ? 'Unmute alarm' : 'Mute alarm';
+        bMute.disabled = off;
+      }
       if (bClear) {
         bClear.disabled = off || !s.fault;
         bClear.title = s.fault ? '' : 'No active fault to clear';
       }
       if (bNight) {
-        bNight.disabled = off || s.night >= 0 || !!s.pump || !!s.fault || unknown || s.lvl < 30;
-        bNight.title = s.night >= 0 ? 'Night check already running' : s.pump ? 'Turn pump off first' : (unknown || s.lvl < 30) ? 'Needs a valid level of at least 30%' : '';
+        const lBlocked = off || s.lphase > 0 || !!s.pump || !!s.fault || unknown || s.lvl < 30;
+        bNight.disabled = lBlocked;
+        bNight.title = s.lphase > 0 ? 'Leak investigation already running' : s.pump ? 'Turn pump off first' : s.fault ? 'Clear fault first' : (unknown || s.lvl < 30) ? 'Needs a valid level of at least 30%' : '';
+      }
+      if (bAbort) {
+        bAbort.hidden = !(s.lphase > 0);
+        bAbort.disabled = off;
       }
       if (bReset) bReset.disabled = off;
       if (b('ctrl-hint')) b('ctrl-hint').textContent = pumpWhy || (s.pump ? 'Pump running; STOP is always available.' : s.auto ? 'Auto mode active (Start runs a one-cycle override).' : 'Manual pump control ready.');
       if (b('night-info')) {
-        b('night-info').textContent = s.night >= 0
-          ? 'Night check in progress: ' + s.night + ' s remaining.'
-          : (s.nres ? 'Last night check: ' + s.nres : '');
+        b('night-info').textContent = s.lphase > 0
+          ? ('Leak investigation Phase ' + s.lphase + ' in progress: ' + Math.max(0, s.night) + ' s remaining.')
+          : (s.nres ? 'Last leak investigation: ' + s.nres : '');
       }
 
       const chartCard = root.querySelector('#ov-chart-card');

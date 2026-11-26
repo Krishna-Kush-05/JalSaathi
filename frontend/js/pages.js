@@ -18,13 +18,24 @@
     FAULT_CLEARED: ['info', 'Active pump fault was cleared.', 'Verify pump operation on next cycle.'],
     MODE_AUTO: ['info', 'Controller switched to Auto mode.', 'Pump will start at 25% and stop at 90%.'],
     MODE_MANUAL: ['info', 'Controller switched to Manual mode.', 'Start and stop the pump manually when needed.'],
-    NIGHT_START: ['info', 'Night check started with pump off.', 'Avoid drawing water until the check finishes.'],
-    NIGHT_RESULT: ['warn', 'Night check completed with a finding.', 'If it says Suspected leak, inspect taps and flush valves.'],
+    NIGHT_START: ['info', 'Leak investigation Phase 1 started (solenoid closed).', 'Avoid drawing water; pump is paused.'],
+    LEAK_P2_START: ['info', 'Leak investigation Phase 2 started (solenoid reopened).', 'Stop all intentional tap use for 3 min.'],
+    LEAK_ABORT: ['warn', 'Leak investigation was aborted and solenoid reopened.', 'Retry when conditions are stable.'],
+    NIGHT_RESULT: ['warn', 'Leak investigation completed.', 'Review finding; single outlet sensor cannot distinguish pipe leak from tap use.'],
+    VALVE_OPEN: ['info', 'Solenoid valve opened.', 'Water supply to distribution line is open.'],
+    VALVE_CLOSE: ['warn', 'Solenoid valve closed.', 'Distribution line is isolated.'],
+    ALARM_MUTED: ['info', 'Buzzer alarm muted by user.', 'Fault detection and Red LED remain active.'],
+    ALARM_UNMUTED: ['info', 'Buzzer alarm unmuted.', 'Audible alerts restored.'],
+    WIFI_CONNECTED: ['info', 'Connected to router Wi-Fi.', 'Access via station IP or jalsaathi.local.'],
+    WIFI_DISCONNECTED: ['warn', 'Router Wi-Fi disconnected.', 'AP fallback (192.168.4.1) remains active.'],
+    WIFI_SAVED: ['info', 'Router Wi-Fi credentials updated.', 'Controller is attempting connection.'],
+    WIFI_CLEARED: ['info', 'Stored router Wi-Fi credentials cleared.', 'Controller remains available on AP.'],
+    NTP_SYNCED: ['info', 'IST time (UTC+05:30) synchronized via NTP.', 'Calendar-day accounting active.'],
     CONFIG_SAVED: ['info', 'Controller settings were updated.', 'No action needed.'],
-    DAY_RESET: ['info', 'Daily counters were reset for a new 24-hour window.', 'No action needed.'],
-    SENSOR_FAULT: ['crit', 'Ultrasonic level sensor returned invalid readings.', 'Check sensor cable and mounting height.'],
+    DAY_RESET: ['info', 'Daily counters were reset.', 'No action needed.'],
+    SENSOR_FAULT: ['crit', 'Ultrasonic level sensor returned invalid or stale readings.', 'Check sensor cable and mounting height (>= 21 cm).'],
     SENSOR_OK: ['info', 'Ultrasonic level sensor recovered.', 'Confirm tank percentage looks accurate.'],
-    ABNORMAL_CROSSED: ['warn', 'Consumption crossed the expected daily baseline.', 'Review usage or run a night check for suspected leak.']
+    ABNORMAL_CROSSED: ['warn', 'Metered outlet withdrawal crossed the expected daily baseline.', 'Review usage or run a leak investigation.']
   };
 
   function evMeta(code) {
@@ -189,7 +200,7 @@
   JS.pages.reports = {
     render: function (root) {
       root.innerHTML = '<div class="page">' +
-        '<div class="page-head"><div><h1>Reports</h1><div class="muted">24-hour window since boot or reset (no real-time clock)</div></div>' +
+        '<div class="page-head"><div><h1>Reports</h1><div class="muted" data-bind="rep-win">Daily accounting window</div></div>' +
           '<div class="ctrl-row no-print"><button type="button" class="btn" id="rep-csv">Export CSV</button><button type="button" class="btn btn-primary" id="rep-print">Print</button></div></div>' +
         '<section class="tiles-grid">' +
           '<div class="card"><div class="muted">Pump run time</div><div class="kpi-val num" data-bind="run">—</div></div>' +
@@ -201,18 +212,19 @@
           '<div class="card"><div class="card-head"><h2>Consumption vs baseline</h2></div><div id="rep-cons-chart"></div></div>' +
           '<div class="card" id="rep-pump-card"><div class="card-head"><h2>Litres pumped per interval</h2></div><div id="rep-pump-chart"></div></div>' +
         '</section>' +
-        '<section class="card"><div class="card-head"><h2>Cost Summary</h2><span class="muted">Water loss is not measured.</span></div>' +
+        '<section class="card"><div class="card-head"><h2>Cost Summary</h2><span class="muted">Downstream leakage is already included in metered outlet withdrawal.</span></div>' +
           '<div class="hero-stats">' +
-            '<div><span class="muted">Estimated Consumption Cost: </span><strong class="num" data-bind="cc">—</strong></div>' +
-            '<div><span class="muted">Estimated Excess Consumption Cost: </span><strong class="num" data-bind="ce">—</strong></div>' +
+            '<div><span class="muted">Estimated Water Cost: </span><strong class="num" data-bind="cc">—</strong></div>' +
+            '<div><span class="muted">Estimated Excess Cost: </span><strong class="num" data-bind="ce">—</strong></div>' +
             '<div><span class="muted">Tariff: </span><strong class="num" data-bind="tar">—</strong></div>' +
           '</div>' +
         '</section>' +
         '<details class="card"><summary style="cursor:pointer;font-weight:600">How these numbers are calculated</summary><ul class="limits-list">' +
-          '<li><strong>Water consumption:</strong> litres pumped minus change in stored tank volume.</li>' +
-          '<li><strong>Abnormal consumption:</strong> consumption above the expected baseline (residents x litres per person per day).</li>' +
-          '<li><strong>Night check:</strong> monitors tank level drop with the pump off; any finding is reported as a suspected leak.</li>' +
-          '<li><strong>Water loss is not measured:</strong> only one flow sensor is installed at the pump outlet, not on building distribution pipes.</li>' +
+          '<li><strong>Metered outlet withdrawal:</strong> valid YF-S201 flow pulses divided by calibrated pulses per litre (counted whether pump is ON or OFF).</li>' +
+          '<li><strong>Expected daily baseline:</strong> residents x litres per person per day (LPCD).</li>' +
+          '<li><strong>Abnormal withdrawal:</strong> metered outlet withdrawal above the expected daily baseline.</li>' +
+          '<li><strong>Two-phase leak investigation:</strong> Phase 1 closes solenoid to observe tank-side pre-valve level drop; Phase 2 reopens solenoid to observe downstream flow. Results are reported as suspected leakage only.</li>' +
+          '<li><strong>Measurement limitation:</strong> a single outlet flow sensor cannot distinguish normal tap use from downstream pipe leakage, and tank-side leaks before the meter are not counted by the flow sensor.</li>' +
         '</ul></details>' +
       '</div>';
       root.querySelector('#rep-print').onclick = function () { window.print(); };
@@ -224,6 +236,7 @@
       const s = store.state;
       if (!root || !s) return;
       const b = function (k) { return root.querySelector('[data-bind="' + k + '"]'); };
+      if (b('rep-win')) b('rep-win').textContent = s.ntp && s.time ? ('IST calendar day (' + s.time + ')') : '24-hour uptime fallback (NTP not synced)';
       if (b('run')) b('run').textContent = h.dur(s.run);
       if (b('cyc')) b('cyc').textContent = Math.round(s.cyc);
       if (b('outlet')) b('outlet').textContent = Math.round(s.outlet != null ? s.outlet : s.cons) + ' L';
@@ -267,15 +280,15 @@
     const s = store.state;
     if (!s) return;
     const rows = [
-      ['Metric', 'Value', 'Note'], ['Window', '24h since boot/reset', 'No RTC'],
-      ['Water consumption (L)', Math.round(s.cons), 'Pumped minus tank delta'],
-      ['Expected baseline (L)', Math.round(s.base), s.res + ' residents x ' + s.lpcd + ' LPCD'],
-      ['Abnormal consumption (L)', Math.round(s.exc), 'Above expected baseline'],
-      ['Estimated Consumption Cost (Rs)', Math.round(s.cc), 'Tariff ' + s.tar + ' Rs/KL'],
-      ['Estimated Excess Consumption Cost (Rs)', Math.round(s.ce), 'Water loss is not measured.'],
+      ['Window', s.ntp && s.time ? ('IST ' + s.time) : '24h uptime fallback', s.ntp ? 'NTP synced' : 'No NTP'],
+      ['Metered outlet withdrawal (L)', Math.round(s.cons), 'YF-S201 pulses / calibration'],
+      ['Expected daily baseline (L)', Math.round(s.base), s.res + ' residents x ' + s.lpcd + ' LPCD'],
+      ['Abnormal withdrawal (L)', Math.round(s.exc), 'Above expected baseline'],
+      ['Estimated Water Cost (Rs)', Math.round(s.cc), 'Tariff ' + s.tar + ' Rs/KL'],
+      ['Estimated Excess Cost (Rs)', Math.round(s.ce), 'Already included in metered outlet total'],
       ['Overflows prevented', Math.round(s.ovf), 'Count only'],
-      ['Night check result', s.nres || 'None', 'Suspected leak check'],
-      [], ['Sample', 'Level (%)', 'Flow (L/min)', 'Pumped (L)']
+      ['Leak investigation result', s.nres || 'None', 'Suspected leakage only'],
+      [], ['Sample', 'Level (%)', 'Outlet Flow (L/min)', 'Outlet Withdrawal (L)']
     ];
     const hist = store.history;
     if (hist && hist.n) {
@@ -299,14 +312,33 @@
     render: function (root) {
       const s = store.state || {};
       const hostedHtml = JS.mode === 'HOSTED' ? '<section class="card form-grid">' +
-        '<div class="field"><label for="s-addr">Device address (optional)</label><input id="s-addr" class="input" placeholder="http://192.168.4.1" value="' + h.esc(store.addr) + '"><div class="muted">Leave blank to use Demo mode.</div></div>' +
+        '<div class="field"><label for="s-addr">Device address (optional)</label><input id="s-addr" class="input" placeholder="http://192.168.4.1" value="' + h.esc(store.addr) + '"><div class="muted">Leave blank to use Demo or MQTT mode.</div></div>' +
         '<div class="field"><label>Theme</label><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></div>' +
-      '</section>' : '';
+      '</section>' +
+      '<form id="mqtt-form" class="card">' +
+        '<div class="card-head"><h2>Hosted MQTT Telemetry (Read-Only)</h2><div class="ctrl-row"><button type="submit" class="btn btn-primary">Connect MQTT</button><button type="button" class="btn btn-ghost" id="m-clear">Disconnect</button></div></div>' +
+        '<div class="form-grid">' +
+          '<div class="field"><label for="m-url">Broker WSS URL</label><input id="m-url" class="input" placeholder="wss://broker.example.com:8084/mqtt" value="' + h.esc(store.mqttUrl) + '"></div>' +
+          '<div class="field"><label for="m-topic">Topic Prefix</label><input id="m-topic" class="input" placeholder="jalsaathi/jalsaathi-01" value="' + h.esc(store.mqttTopic) + '"></div>' +
+          '<div class="field"><label for="m-user">Read-only Username (optional)</label><input id="m-user" class="input" value="' + h.esc(store.mqttUser) + '"></div>' +
+          '<div class="field"><label for="m-pass">Read-only Password (optional)</label><input id="m-pass" class="input" type="password" value="' + h.esc(store.mqttPass) + '"></div>' +
+        '</div>' +
+      '</form>' : '';
+
+      const wifiHtml = !JS.isRemoteViewOnly() ? '<form id="wifi-form" class="card">' +
+        '<div class="card-head"><h2>Router Wi-Fi Setup (AP+STA)</h2><div class="ctrl-row"><button type="submit" class="btn btn-primary" id="w-save">Save Wi-Fi</button><button type="button" class="btn btn-ghost" id="w-clear">Clear Wi-Fi</button></div></div>' +
+        '<div class="form-grid">' +
+          '<div class="field"><label for="w-ssid">2.4 GHz Router SSID</label><input id="w-ssid" class="input" placeholder="HomeWiFi" value="' + h.esc(s.wssid || '') + '"></div>' +
+          '<div class="field"><label for="w-pass">Wi-Fi Password</label><input id="w-pass" class="input" type="password" placeholder="' + (s.wpassSet ? '(saved on device; enter to change)' : 'Enter password') + '"></div>' +
+        '</div>' +
+        '<div class="muted" data-bind="wifi-st">' + (s.staOk ? ('Connected: ' + h.esc(s.staIp) + ' (or jalsaathi.local)') : 'Not connected to router; AP 192.168.4.1 active.') + '</div>' +
+      '</form>' : '';
 
       setLoaded = !!store.state;
       root.innerHTML = '<div class="page">' +
         '<div class="page-head"><h1>Settings</h1><span class="muted">Tank geometry, baseline &amp; calibration</span></div>' +
         hostedHtml +
+        wifiHtml +
         '<form id="set-form" class="card" novalidate>' +
           '<div class="card-head"><h2>Controller Parameters</h2><button type="submit" class="btn btn-primary" id="s-save">Save to Controller</button></div>' +
           '<div class="form-grid">' +
@@ -317,6 +349,11 @@
             '<div class="field"><label for="s-emp">Sensor distance at EMPTY (cm)</label><input id="s-emp" class="input" type="number" min="26" step="1" value="' + h.esc(s.emp || 120) + '"><div class="field-err" data-err="emp"></div></div>' +
             '<div class="field"><label for="s-ful">Sensor distance at FULL (cm)</label><input id="s-ful" class="input" type="number" min="21" step="1" value="' + h.esc(s.ful || 25) + '"><div class="muted">Must be >= 21 cm (JSN-SR04T blind zone).</div><div class="field-err" data-err="ful"></div></div>' +
             '<div class="field"><label for="s-ppl">Flow pulses per litre</label><input id="s-ppl" class="input" type="number" min="50" step="1" value="' + h.esc(s.ppl || 450) + '"><div class="field-err" data-err="ppl"></div></div>' +
+            '<div class="field"><label for="s-fgr">Filling-response interval (s)</label><input id="s-fgr" class="input" type="number" min="10" step="1" value="' + h.esc(s.fgr || 30) + '"><div class="field-err" data-err="fgr"></div></div>' +
+            '<div class="field"><label for="s-vtype">Solenoid Valve Type</label><select id="s-vtype" class="input"><option value="1">Normally Closed (NC)</option><option value="0">Normally Open (NO)</option></select></div>' +
+            '<div class="field"><label for="s-spol">Solenoid Relay Polarity</label><select id="s-spol" class="input"><option value="1">Active LOW</option><option value="0">Active HIGH</option></select></div>' +
+            '<div class="field"><label for="s-pbz">Buzzer Type</label><select id="s-pbz" class="input"><option value="0">Active Buzzer</option><option value="1">Passive Buzzer (tone)</option></select></div>' +
+            '<div class="field"><label for="s-sched">Scheduled 02:00 IST Leak Check</label><select id="s-sched" class="input"><option value="0">Disabled (Default)</option><option value="1">Enabled (requires NTP)</option></select></div>' +
           '</div>' +
         '</form>' +
         '<section class="two-col">' +
@@ -339,6 +376,50 @@
           JS.pollNow(true);
         };
         root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
+        root.querySelector('#mqtt-form').onsubmit = function (e) {
+          e.preventDefault();
+          store.mqttUrl = root.querySelector('#m-url').value.trim();
+          store.mqttTopic = root.querySelector('#m-topic').value.trim() || 'jalsaathi/jalsaathi-01';
+          store.mqttUser = root.querySelector('#m-user').value.trim();
+          store.mqttPass = root.querySelector('#m-pass').value;
+          try {
+            localStorage.setItem('js_mqtt_url', store.mqttUrl);
+            localStorage.setItem('js_mqtt_topic', store.mqttTopic);
+            localStorage.setItem('js_mqtt_user', store.mqttUser);
+            localStorage.setItem('js_mqtt_pass', store.mqttPass);
+          } catch (_) {}
+          JS.connectMqtt();
+        };
+        root.querySelector('#m-clear').onclick = function () {
+          store.mqttUrl = '';
+          try { localStorage.removeItem('js_mqtt_url'); } catch (_) {}
+          root.querySelector('#m-url').value = '';
+          JS.connectMqtt();
+          JS.pollNow(true);
+        };
+      }
+
+      const wifiForm = root.querySelector('#wifi-form');
+      if (wifiForm) {
+        wifiForm.onsubmit = async function (e) {
+          e.preventDefault();
+          const wssid = root.querySelector('#w-ssid').value.trim();
+          const wpass = root.querySelector('#w-pass').value;
+          if (!wssid) { h.toast('Enter a 2.4 GHz Wi-Fi SSID'); return; }
+          try {
+            const p = { wssid: wssid };
+            if (wpass) p.wpass = wpass;
+            h.toast(await JS.api.set(p));
+            root.querySelector('#w-pass').value = '';
+            await JS.pollNow(true);
+          } catch (err) { h.toast(err.message || 'Wi-Fi save failed'); }
+        };
+        root.querySelector('#w-clear').onclick = async function () {
+          try {
+            h.toast(await JS.api.set({ wclear: 1 }));
+            await JS.pollNow(true);
+          } catch (err) { h.toast(err.message || 'Clear failed'); }
+        };
       }
 
       root.querySelector('#wiz-emp').onclick = function () {
@@ -376,7 +457,9 @@
         cap: Number(root.querySelector('#s-cap').value), res: Number(root.querySelector('#s-res').value),
         lpcd: Number(root.querySelector('#s-lpcd').value), tar: Number(root.querySelector('#s-tar').value),
         emp: Number(root.querySelector('#s-emp').value), ful: Number(root.querySelector('#s-ful').value),
-        ppl: Number(root.querySelector('#s-ppl').value)
+        ppl: Number(root.querySelector('#s-ppl').value), fgr: Number(root.querySelector('#s-fgr').value),
+        vtype: Number(root.querySelector('#s-vtype').value), spol: Number(root.querySelector('#s-spol').value),
+        pbz: Number(root.querySelector('#s-pbz').value), schedLeak: Number(root.querySelector('#s-sched').value)
       };
       const errs = {};
       if (!(vals.cap >= 1)) errs.cap = 'Must be >= 1 L';
@@ -386,6 +469,7 @@
       if (!(vals.ful >= 21)) errs.ful = 'Must be >= 21 cm (blind zone)';
       if (!(vals.emp >= vals.ful + 5)) errs.emp = 'Must be >= FULL + 5 cm';
       if (!(vals.ppl >= 50)) errs.ppl = 'Must be >= 50 pulses/L';
+      if (!(vals.fgr >= 10)) errs.fgr = 'Must be >= 10 s';
       root.querySelectorAll('[data-err]').forEach(function (el) { el.textContent = errs[el.dataset.err] || ''; });
       if (Object.keys(errs).length) return;
       try {
@@ -405,7 +489,7 @@
       const plsEl = root.querySelector('[data-bind="live-pls"]');
       if (!setLoaded) {
         setLoaded = true;
-        [['cap', 's-cap'], ['res', 's-res'], ['lpcd', 's-lpcd'], ['tar', 's-tar'], ['emp', 's-emp'], ['ful', 's-ful'], ['ppl', 's-ppl']].forEach(function (p) {
+        [['cap', 's-cap'], ['res', 's-res'], ['lpcd', 's-lpcd'], ['tar', 's-tar'], ['emp', 's-emp'], ['ful', 's-ful'], ['ppl', 's-ppl'], ['fgr', 's-fgr'], ['vtype', 's-vtype'], ['spol', 's-spol'], ['pbz', 's-pbz'], ['schedLeak', 's-sched']].forEach(function (p) {
           const el = root.querySelector('#' + p[1]);
           if (el && s[p[0]] != null) el.value = s[p[0]];
         });

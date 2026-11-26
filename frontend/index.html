@@ -107,7 +107,7 @@
 
   <dialog id="confirm-dialog" class="dialog">
     <h3>Reset today's totals?</h3>
-    <p class="muted">This clears today's water consumption, pumped litres, excess consumption, pump run time, cycles, and overflow count on the controller.</p>
+    <p class="muted">This clears today's metered outlet withdrawal, excess withdrawal, pump run time, cycles, and overflow count on the controller.</p>
     <div class="dialog-actions">
       <button type="button" class="btn btn-ghost" id="confirm-cancel">Cancel</button>
       <button type="button" class="btn btn-danger" id="confirm-ok">Reset Totals</button>
@@ -116,13 +116,14 @@
 
   <dialog id="about-dialog" class="dialog">
     <h3>About JalSaathi &amp; Prototype Limits</h3>
-    <p>JalSaathi is a retrofit water accounting controller for a single overhead tank. It tracks building consumption against a baseline, estimates rupee impact, and protects the pump.</p>
+    <p>JalSaathi is a retrofit water accounting and pump safety controller for a single overhead tank. It measures tank level (JSN-SR04T) and tank-outlet withdrawal (YF-S201), controls a solenoid valve for two-phase leak investigation, and protects the pump.</p>
     <ul class="limits-list">
-      <li>YF-S201 flow sensor accuracy is about +/-10%.</li>
+      <li>YF-S201 flow sensor accuracy is about +/-10% and measures total outlet flow (normal household use plus any downstream leakage).</li>
+      <li>A single outlet flow sensor cannot prove whether downstream flow is a pipe leak or an open tap.</li>
+      <li>Tank-side leaks before the flow meter are investigated via ultrasonic level change with the solenoid closed.</li>
       <li>The 5 V DC pump in the prototype is a stand-in for an AC pump, which requires a properly rated contactor.</li>
-      <li>No real-time clock: "today" is a 24-hour window since boot or last reset.</li>
       <li>Ultrasonic level resolution is about 1 cm (JSN-SR04T blind zone &lt; 21 cm).</li>
-      <li>Water loss is not measured because only one flow sensor is installed at the pump outlet.</li>
+      <li>Calendar-day boundaries use IST (UTC+05:30) when NTP is synced, or a 24-hour uptime window offline.</li>
     </ul>
     <div class="dialog-actions">
       <button type="button" class="btn btn-primary" id="about-close">Close</button>
