@@ -27,13 +27,14 @@ const float LOW_PCT = 25, HIGH_PCT = 90;                  // auto start / stop l
 const unsigned long MIN_REST_MS = 30000;                  // pump rest time between runs
 const unsigned long MAX_RUN_MS = 10UL * 60000;            // longest allowed continuous run
 const float MIN_VALID_CM = 21;                            // JSN-SR04T blind zone
-const unsigned long NIGHT_CHECK_MS = 180000;              // demo: 3 min. Real use: 3 h scheduled by RTC/NTP
-const float NIGHT_DROP_PCT = 5;                           // idle drop above this (% of tank) = suspected leak
+const unsigned long LEAK_PHASE_MS = 180000;               // 3 min per phase (Phase 1 valve closed, Phase 2 valve open)
+const float NIGHT_DROP_PCT = 5;                           // idle drop above this (% of tank) = suspected tank-side loss
 
 // ---------- Settings (editable on the web page, stored in flash) ----------
 struct Cfg {
   float cap=20, emptyCm=50, fullCm=25, lpcd=135, tariff=30, ppl=450;
   int res=4, fillGrace=30;
+  bool valveNC=true, solActiveLow=true, schedLeak=false;
 } cfg;
 
 Preferences prefs;
@@ -95,11 +96,15 @@ struct HistoryRecord {
 } historyRing[120];
 uint8_t historyCount = 0, historyNext = 0;
 
-bool nightActive = false;
-unsigned long nightStartMs = 0;
-
-float nightStartPct = 0;
-char nightMsg[90] = "Not run yet";
+enum LeakPhase {
+  LEAK_IDLE = 0, LEAK_P1_CLOSED = 1, LEAK_P2_OPEN = 2
+};
+LeakPhase leakPhase = LEAK_IDLE;
+bool valveOpen = true, manualValveClosed = false;
+bool leakSuspected = false, p1TankLoss = false;
+unsigned long leakStartMs = 0;
+float leakStartPct = 0, leakStartVol = 0, leakStartOutlet = 0, p1LossL = 0;
+char nightMsg[120] = "Not run yet";
 char lastMsg[60] = "";
 
 void IRAM_ATTR onPulse() {
@@ -129,6 +134,21 @@ void persistDay(bool force = false);
 
 void relayWrite(int pin, bool on) {
   digitalWrite(pin, on ? (RELAY_ACTIVE_LOW ? LOW : HIGH) : (RELAY_ACTIVE_LOW ? HIGH : LOW));
+}
+
+void valveWritePin(bool open) {
+  bool energize = cfg.valveNC ? open : !open;
+  digitalWrite(SOLENOID_RELAY_PIN, energize ? (cfg.solActiveLow ? LOW : HIGH) : (cfg.solActiveLow ? HIGH : LOW));
+}
+
+void valveSet(bool open, const char* evCode = nullptr, const char* evText = nullptr) {
+  valveOpen = open;
+  valveWritePin(open);
+  if (evCode && evText) addEvent(evCode, evText);
+}
+
+bool leakActive() {
+  return leakPhase != LEAK_IDLE;
 }
 
 float volNow() {
@@ -165,6 +185,9 @@ void loadCfg() {
   cfg.ppl = prefs.getFloat("ppl", cfg.ppl);
   cfg.res = prefs.getInt("res", cfg.res);
   cfg.fillGrace = prefs.getInt("fgr", cfg.fillGrace);
+  cfg.valveNC = prefs.getBool("vnc", cfg.valveNC);
+  cfg.solActiveLow = prefs.getBool("sal", cfg.solActiveLow);
+  cfg.schedLeak = prefs.getBool("slk", cfg.schedLeak);
   dayOutletL = prefs.getFloat("dol", 0);
   dayPulses = prefs.getUInt("dpls", 0);
   overflowStops = prefs.getInt("ovf", 0);
@@ -190,6 +213,9 @@ void saveCfg() {
   prefs.putFloat("ppl", cfg.ppl);
   prefs.putInt("res", cfg.res);
   prefs.putInt("fgr", cfg.fillGrace);
+  prefs.putBool("vnc", cfg.valveNC);
+  prefs.putBool("sal", cfg.solActiveLow);
+  prefs.putBool("slk", cfg.schedLeak);
 }
 
 void persistDay(bool force = false) {
@@ -367,21 +393,61 @@ void historyTask() {
   if (historyCount < 120) historyCount++;
 }
 
-// ---------- Night check (suspected level drop only) ----------
+// ---------- Two-phase controlled leak investigation ----------
+void abortLeakInvestigation(const char* reason) {
+  leakPhase = LEAK_IDLE;
+  valveSet(true, "VALVE_OPEN", "Solenoid reopened after investigation abort.");
+  manualValveClosed = false;
+  snprintf(nightMsg, sizeof(nightMsg), "Inconclusive or aborted test (%s)", reason);
+  addEvent("LEAK_ABORT", nightMsg);
+  say("Leak investigation aborted");
+}
+
 void nightTask() {
-  if (!nightActive) return;
-  if (sensorFault || levelPct < 10) {
-    nightActive = false;
-    strcpy(nightMsg, "Check cancelled: sensor fault or low level");
-    addEvent("NIGHT_RESULT", nightMsg);
+  if (leakPhase == LEAK_IDLE) return;
+  if (sensorFault || levelPct < 0 || pumpOn || fault != F_NONE) {
+    abortLeakInvestigation(pumpOn ? "pump active" : "sensor or pump fault");
     return;
   }
-  if (millis() - nightStartMs >= NIGHT_CHECK_MS) {
-    nightActive = false;
-    float dropPct = nightStartPct - levelPct, dropL = dropPct / 100.0f * cfg.cap;
-    if (dropPct > NIGHT_DROP_PCT) snprintf(nightMsg, sizeof(nightMsg), "Suspected leak: level fell %.1f L while pump idle. Investigate.", dropL);
-    else strcpy(nightMsg, "No unusual level drop while idle");
-    addEvent("NIGHT_RESULT", nightMsg);
+  unsigned long elapsed = millis() - leakStartMs;
+  if (leakPhase == LEAK_P1_CLOSED) {
+    if (elapsed >= LEAK_PHASE_MS) {
+      float p1VolDrop = leakStartVol - lastVol;
+      float p1PctDrop = leakStartPct - levelPct;
+      float p1Outlet = dayOutletL - leakStartOutlet;
+      p1TankLoss = (p1PctDrop > NIGHT_DROP_PCT || p1VolDrop > max(1.0f, cfg.cap * 0.03f)) && p1Outlet < 0.3f;
+      p1LossL = max(0.0f, p1VolDrop);
+      leakPhase = LEAK_P2_OPEN;
+      leakStartMs = millis();
+      leakStartVol = lastVol;
+      leakStartOutlet = dayOutletL;
+      valveSet(true, "VALVE_OPEN", "Phase 2: Solenoid reopened for downstream observation.");
+      addEvent("LEAK_P2_START", "Phase 2 started: stop intentional tap use for 3 min.");
+      say("Leak check Phase 2: valve open");
+    }
+  }
+  else if (leakPhase == LEAK_P2_OPEN) {
+    if (elapsed >= LEAK_PHASE_MS) {
+      float p2Outlet = dayOutletL - leakStartOutlet;
+      bool p2Flow = (p2Outlet >= 0.3f || flowLpm > 0.15f);
+      leakPhase = LEAK_IDLE;
+      valveSet(true);
+      manualValveClosed = false;
+      if (p1TankLoss) {
+        leakSuspected = true;
+        snprintf(nightMsg, sizeof(nightMsg), "Suspected tank-side/pre-valve loss (~%.1f L while valve closed).", p1LossL);
+      }
+      else if (p2Flow) {
+        leakSuspected = true;
+        snprintf(nightMsg, sizeof(nightMsg), "Suspected downstream abnormal withdrawal (%.1f L; tap use not distinguishable).", p2Outlet);
+      }
+      else {
+        leakSuspected = false;
+        strcpy(nightMsg, "No suspected leakage detected");
+      }
+      addEvent("NIGHT_RESULT", nightMsg);
+      say("Leak investigation complete");
+    }
   }
 }
 
@@ -429,7 +495,7 @@ void controlTask() {
     }
     return;
   }
-  if (autoMode && fault == F_NONE && !sensorFault && levelPct >= 0 && !nightActive &&
+  if (autoMode && fault == F_NONE && !sensorFault && levelPct >= 0 && !leakActive() &&
   levelPct <= LOW_PCT && now - pumpOffSince >= MIN_REST_MS) {
     pumpSet(true);
     addEvent("PUMP_START_AUTO", "Automatic mode started the pump.");
@@ -443,7 +509,10 @@ const char* alertText() {
   if (fault == F_TIMEOUT) return "FAULT: Pump ran too long without filling";
   if (sensorFault) return "FAULT: Level sensor reading invalid";
   if (levelPct >= HIGH_PCT) return "Tank full";
-  if (nightActive) return "Leak investigation running - pump paused";
+  if (leakPhase == LEAK_P1_CLOSED) return "Leak check Phase 1 (valve closed) - pump paused";
+  if (leakPhase == LEAK_P2_OPEN) return "Leak check Phase 2 (valve open, stop tap use) - pump paused";
+  if (!valveOpen) return "Solenoid valve closed manually";
+  if (leakSuspected) return nightMsg;
   if (consumption() > baseline()) return "Abnormal withdrawal: above expected baseline, investigate";
   return "System normal";
 }
@@ -480,13 +549,13 @@ void handleState() {
   totalPulse = pulses;
   portEXIT_CRITICAL(&mux);
   float cons = consumption(), ex = excess();
-  int nl = nightActive ? (int)((NIGHT_CHECK_MS - (millis() - nightStartMs)) / 1000) : -1;
+  int nl = leakActive() ? (int)((LEAK_PHASE_MS - min(LEAK_PHASE_MS, millis() - leakStartMs)) / 1000UL) : -1;
   unsigned long restRem = (!pumpOn && millis() - pumpOffSince < MIN_REST_MS) ? ((MIN_REST_MS - (millis() - pumpOffSince) + 999) / 1000) : 0;
   snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
 "\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, flowLpm, cons, dayOutletL, baseline(), ex,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
@@ -516,7 +585,7 @@ void handleCmd() {
     else if (fault != F_NONE) say("Clear the fault first");
     else if (sensorFault || levelPct < 0) say("Sensor invalid: cannot start");
     else if (levelPct >= HIGH_PCT) say("Tank already full");
-    else if (nightActive) say("Leak investigation running");
+    else if (leakActive()) say("Leak investigation running");
     else if (millis() - pumpOffSince < MIN_REST_MS) say("Pump resting, wait 30 s");
     else if (autoMode) {
       autoOverride = true;
@@ -543,14 +612,49 @@ void handleCmd() {
     addEvent("DAY_RESET", "Daily accounting window reset.");
     say("Today's totals reset");
   }
-  else if (a == "night") {
-    if (pumpOn || sensorFault || levelPct < 30) say("Need idle pump, valid sensor, level above 30%");
+  else if (a == "valve_open") {
+    if (leakActive()) say("Abort leak investigation first");
     else {
-      nightActive = true;
-      nightStartMs = millis();
-      nightStartPct = levelPct;
-      addEvent("NIGHT_START", "Night check started while pump idle.");
-      say("Night check started");
+      manualValveClosed = false;
+      valveSet(true, "VALVE_OPEN", "Solenoid valve opened manually.");
+      say("Solenoid opened");
+    }
+  }
+  else if (a == "valve_close") {
+    if (leakActive()) say("Leak investigation controlling valve");
+    else {
+      manualValveClosed = true;
+      valveSet(false, "VALVE_CLOSE", "Solenoid valve closed manually.");
+      say("Solenoid closed");
+    }
+  }
+  else if (a == "valve") {
+    if (leakActive()) say("Leak investigation controlling valve");
+    else {
+      bool nextOpen = !valveOpen;
+      manualValveClosed = !nextOpen;
+      valveSet(nextOpen, nextOpen ? "VALVE_OPEN" : "VALVE_CLOSE", nextOpen ? "Solenoid valve opened manually." : "Solenoid valve closed manually.");
+      say(nextOpen ? "Solenoid opened" : "Solenoid closed");
+    }
+  }
+  else if (a == "leak_abort") {
+    if (leakActive()) abortLeakInvestigation("user aborted");
+    else say("No leak investigation active");
+  }
+  else if (a == "night") {
+    if (leakActive()) say("Leak investigation already running");
+    else if (pumpOn || fault != F_NONE || sensorFault || levelPct < 30) say("Need idle pump, no fault, valid sensor, level >= 30%");
+    else {
+      leakPhase = LEAK_P1_CLOSED;
+      leakSuspected = false;
+      p1TankLoss = false;
+      leakStartMs = millis();
+      leakStartPct = levelPct;
+      leakStartVol = lastVol;
+      leakStartOutlet = dayOutletL;
+      valveSet(false, "VALVE_CLOSE", "Phase 1: Solenoid closed for tank-side check.");
+      addEvent("NIGHT_START", "Leak investigation Phase 1 started (valve closed, 3 min).");
+      say("Leak check Phase 1 started");
     }
   }
   corsHeaders();
@@ -567,6 +671,9 @@ void handleSet() {
   if (server.hasArg("tar")) n.tariff = server.arg("tar").toFloat();
   if (server.hasArg("ppl")) n.ppl = server.arg("ppl").toFloat();
   if (server.hasArg("fgr")) n.fillGrace = server.arg("fgr").toInt();
+  if (server.hasArg("vtype")) n.valveNC = server.arg("vtype").toInt() != 0;
+  if (server.hasArg("spol")) n.solActiveLow = server.arg("spol").toInt() != 0;
+  if (server.hasArg("schedLeak")) n.schedLeak = server.arg("schedLeak").toInt() != 0;
   if (n.cap <= 0 || n.ppl <= 0 || n.res < 1 || n.lpcd <= 0 || n.tariff < 0 || n.fillGrace < 10 || n.fullCm < MIN_VALID_CM || n.emptyCm < n.fullCm + 5) {
     corsHeaders();
     server.send(200, "text/plain", "Rejected: check values (FULL distance must be >= 21 cm and less than EMPTY)");
@@ -575,6 +682,7 @@ void handleSet() {
   bool accountingCalibrationChanged = n.cap != cfg.cap || n.emptyCm != cfg.emptyCm || n.fullCm != cfg.fullCm;
   cfg = n;
   saveCfg();
+  valveWritePin(valveOpen);
   if (accountingCalibrationChanged) {
     if (distN >= 3) updateLevel();   // re-scale level with the new calibration before re-basing the day
     resetDayTotals();
@@ -651,6 +759,7 @@ void setup() {
   pinMode(FLOW_PIN, INPUT);
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), onPulse, FALLING);
   loadCfg();
+  valveSet(true);
   historyOutletBase = dayOutletL;
   Wire.begin(SDA_PIN, SCL_PIN);
   lcd.init();

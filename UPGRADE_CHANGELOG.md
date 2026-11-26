@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-2-PUMP-SAFETY` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-3-VALVE-LEAK-LOGIC` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -51,6 +51,23 @@
 | **Verification** | `python tools/build_ui_header.py`, `node --check` on JS files, Python verification of `Estimated Inflow = deltaVol + deltaOutlet` under concurrent withdrawal, filling failure, and normal filling cases. |
 | **Limitations** | Hardware relay and ultrasonic/flow response not tested on physical ESP32. |
 | **Git checkpoint** | Tag `PHASE-2-PUMP-SAFETY` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 3 — Solenoid and Leak Investigation
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 3 — Solenoid and Leak Investigation |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Implemented configurable solenoid valve control (`valveSet`, `valveNC`, `solActiveLow`) on GPIO 26 with `valve_open`, `valve_close`, `valve` commands; implemented non-blocking two-phase leak investigation (`LEAK_P1_CLOSED` 3 min -> `LEAK_P2_OPEN` 3 min) with preconditions (pump OFF, valid sensor, level >= 30%, no fault), automatic valve reopening on completion or abort (`leak_abort`), pump auto-start blocking during investigation, and `schedLeak` disabled by default; exposed `valve`, `vtype`, `spol`, `lphase`, `lsus`, `schedLeak` in `/api/state`. |
+| **Reason** | Replace single-phase level-drop check with controlled valve-isolation + downstream-observation test. |
+| **Verification** | Python verification of NC/NO valve polarity + active-LOW/HIGH relay truth table and state machine transitions. |
+| **Limitations** | Physical solenoid valve and 3-minute timed run not tested on ESP32 hardware. |
+| **Git checkpoint** | Tag `PHASE-3-VALVE-LEAK-LOGIC` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---
