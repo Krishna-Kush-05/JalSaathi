@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-4-LOCAL-INDICATORS` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-5-NETWORK-TIME` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -85,6 +85,23 @@
 | **Verification** | Python truth-table verification of LED priority hierarchy (Red > Amber > Green blink > Green, and normal outlet flow while pump OFF stays Green). |
 | **Limitations** | Physical LEDs, buzzer (active/passive), and 16x2 I2C LCD not tested on ESP32 hardware. |
 | **Git checkpoint** | Tag `PHASE-4-LOCAL-INDICATORS` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 5 — Wi-Fi and NTP
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 5 — Wi-Fi and NTP |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Switched Wi-Fi from `WIFI_AP` to `WIFI_AP_STA` keeping `JalSaathi` hotspot fallback (`192.168.4.1`); added Preferences-persisted router SSID/password (`wssid`, `wpass`, `wclear`), non-blocking `networkTask()` auto-reconnect (15 s interval), mDNS (`jalsaathi.local`), and IST NTP (`configTime(19800, 0, ...)` UTC+05:30); added `ntpSynced` guard (`epoch >= 1700000000`) so calendar-day reset, IST `time` string, event `ts` timestamps, and optional 02:00 AM scheduled leak check only activate after valid NTP sync (falling back to uptime-based 24 h window offline); updated LCD Page 3 to show STA IP when connected; exposed `staOk`, `staIp`, `wssid`, `wpassSet`, `mdns`, `ntp`, `time` in `/api/state` without ever disclosing `wifiPass`. |
+| **Reason** | Allow local access over home router with internet access while keeping AP fallback and accurate IST daily boundaries. |
+| **Verification** | Python source verification of `WIFI_AP_STA`, mDNS, IST NTP offset (19800 s), and absence of `wifiPass` in `handleState()`. |
+| **Limitations** | Router association, mDNS resolution, and live NTP sync require physical ESP32 + 2.4 GHz Wi-Fi network. |
+| **Git checkpoint** | Tag `PHASE-5-NETWORK-TIME` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---

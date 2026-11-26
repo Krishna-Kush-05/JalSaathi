@@ -3,10 +3,12 @@
 // Library needed: "LiquidCrystal I2C". WebServer/WiFi/Preferences come with the ESP32 core.
 // The dashboard (index_html.h) is generated from /frontend by tools/build_ui_header.py - do not edit it by hand.
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <WebServer.h>
 #include <Wire.h>
 #include <Preferences.h>
 #include <LiquidCrystal_I2C.h>
+#include <time.h>
 
 #include "index_html.h"
 
@@ -89,10 +91,18 @@ bool lastPersistedAbn = false;
 
 struct EventRecord {
   uint32_t t;
+  uint32_t epoch;
   char code[24];
   char text[112];
 } eventRing[50];
 uint8_t eventCount = 0, eventNext = 0;
+
+bool ntpSynced = false;
+uint32_t savedDayKey = 0, lastSchedDayKey = 0;
+char wifiSsid[33] = "";
+char wifiPass[65] = "";
+bool mdnsStarted = false;
+unsigned long lastWifiTryMs = 0;
 
 struct HistoryRecord {
   float level, flow, outlet;
@@ -144,9 +154,39 @@ void say(const char* m) {
   lastMsg[sizeof(lastMsg) - 1] = 0;
 }
 
+uint32_t currentEpoch() {
+  if (!ntpSynced) return 0;
+  time_t now;
+  time(&now);
+  return now >= 1700000000L ? (uint32_t)now : 0;
+}
+
+uint32_t currentDayKey() {
+  if (!ntpSynced) return 0;
+  time_t now;
+  time(&now);
+  if (now < 1700000000L) return 0;
+  struct tm tmNow;
+  localtime_r(&now, &tmNow);
+  return (uint32_t)(tmNow.tm_year + 1900) * 10000UL + (uint32_t)(tmNow.tm_mon + 1) * 100UL + (uint32_t)tmNow.tm_mday;
+}
+
+void formatIstTime(char* buf, size_t len) {
+  if (!ntpSynced) { buf[0] = 0; return; }
+  time_t now;
+  time(&now);
+  if (now < 1700000000L) { buf[0] = 0; return; }
+  struct tm tmNow;
+  localtime_r(&now, &tmNow);
+  snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d",
+    tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+    tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+}
+
 void addEvent(const char* code, const char* text) {
   EventRecord &e = eventRing[eventNext];
   e.t = millis() / 1000UL;
+  e.epoch = currentEpoch();
   strncpy(e.code, code, sizeof(e.code) - 1);
   e.code[sizeof(e.code) - 1] = 0;
   strncpy(e.text, text, sizeof(e.text) - 1);
@@ -216,6 +256,10 @@ void loadCfg() {
   cfg.solActiveLow = prefs.getBool("sal", cfg.solActiveLow);
   cfg.schedLeak = prefs.getBool("slk", cfg.schedLeak);
   cfg.passiveBuzzer = prefs.getBool("pbz", cfg.passiveBuzzer);
+  prefs.getString("wssid", wifiSsid, sizeof(wifiSsid));
+  prefs.getString("wpass", wifiPass, sizeof(wifiPass));
+  savedDayKey = prefs.getUInt("dkey", 0);
+  lastSchedDayKey = prefs.getUInt("lsdk", 0);
   dayOutletL = prefs.getFloat("dol", 0);
   dayPulses = prefs.getUInt("dpls", 0);
   overflowStops = prefs.getInt("ovf", 0);
@@ -267,6 +311,7 @@ void persistDay(bool force = false) {
   prefs.putUInt("elapsed", (millis() - dayStartMs) / 1000UL);
   prefs.putBool("abn", abnormalRecorded);
   prefs.putBool("init", true);
+  if (savedDayKey > 0) prefs.putUInt("dkey", savedDayKey);
   lastPersistedOutletL = dayOutletL;
   lastPersistedRunSec = runSecondsToday;
   lastPersistedCycles = cyclesToday;
@@ -382,10 +427,42 @@ void resetDayTotals() {
   cyclesToday = 0;
   runSecondsToday = 0;
   abnormalRecorded = false;
+  uint32_t dk = currentDayKey();
+  if (dk > 0) savedDayKey = dk;
   persistDay(true);
 }
 
 void dayTask() {
+  uint32_t dk = currentDayKey();
+  if (dk > 0) {
+    if (!dayInit || (savedDayKey > 0 && savedDayKey != dk)) {
+      resetDayTotals();
+    }
+    else if (savedDayKey == 0) {
+      savedDayKey = dk;
+      persistDay(true);
+    }
+    if (cfg.schedLeak && !leakActive() && !pumpOn && fault == F_NONE && !sensorFault && levelPct >= 30 && lastSchedDayKey != dk) {
+      time_t now;
+      time(&now);
+      struct tm tmNow;
+      localtime_r(&now, &tmNow);
+      if (tmNow.tm_hour == 2 && tmNow.tm_min < 5) {
+        lastSchedDayKey = dk;
+        prefs.putUInt("lsdk", lastSchedDayKey);
+        leakPhase = LEAK_P1_CLOSED;
+        leakSuspected = false;
+        p1TankLoss = false;
+        leakStartMs = millis();
+        leakStartPct = levelPct;
+        leakStartVol = lastVol;
+        leakStartOutlet = dayOutletL;
+        valveSet(false, "VALVE_CLOSE", "Scheduled Phase 1: Solenoid closed.");
+        addEvent("NIGHT_START", "Scheduled leak investigation started.");
+      }
+    }
+    return;
+  }
   if (!dayInit || millis() - dayStartMs > 86400000UL) resetDayTotals();
 }
 
@@ -535,7 +612,40 @@ void controlTask() {
   }
 }
 
-// ---------- Local display + buzzer ----------
+void startSta() {
+  if (wifiSsid[0] == 0) return;
+  WiFi.begin(wifiSsid, wifiPass);
+  lastWifiTryMs = millis();
+}
+
+void networkTask() {
+  static bool wasStaConnected = false;
+  static unsigned long lastNtpCheckMs = 0;
+  unsigned long now = millis();
+  bool staConnected = (WiFi.status() == WL_CONNECTED);
+  if (staConnected && !wasStaConnected) {
+    wasStaConnected = true;
+    addEvent("WIFI_CONNECTED", "Connected to router Wi-Fi.");
+    if (!mdnsStarted) mdnsStarted = MDNS.begin("jalsaathi");
+    configTime(19800, 0, "pool.ntp.org", "time.nist.gov");
+  }
+  else if (!staConnected && wasStaConnected) {
+    wasStaConnected = false;
+    addEvent("WIFI_DISCONNECTED", "Router Wi-Fi disconnected; AP fallback active.");
+  }
+  if (!staConnected && wifiSsid[0] != 0 && now - lastWifiTryMs >= 15000UL) {
+    startSta();
+  }
+  if (staConnected && !ntpSynced && now - lastNtpCheckMs >= 2000UL) {
+    lastNtpCheckMs = now;
+    time_t tNow;
+    time(&tNow);
+    if (tNow >= 1700000000L) {
+      ntpSynced = true;
+      addEvent("NTP_SYNCED", "IST time synchronized via NTP.");
+    }
+  }
+}
 const char* alertText() {
   if (fault == F_FILL_FAIL) return "FAULT: Possible Filling Failure - check sump, pump or plumbing";
   if (fault == F_TIMEOUT) return "FAULT: Pump ran too long without filling";
@@ -627,7 +737,8 @@ void localTask() {
   else {
     const char* stStr = (fault != F_NONE || sensorFault) ? "FAULT" : leakActive() ? "LEAKCHK" : leakSuspected ? "SUSPECT" : (excess() > 0 ? "HIGHUSE" : "OK");
     snprintf(a, 20, "%-7s V:%s", stStr, valveOpen ? "OPEN" : "CLSD");
-    snprintf(b, 20, "AP 192.168.4.1");
+    if (WiFi.status() == WL_CONNECTED) snprintf(b, 20, "%s", WiFi.localIP().toString().c_str());
+    else snprintf(b, 20, "AP 192.168.4.1");
   }
   lcd.setCursor(0, 0);
   lcd.printf("%-16s", a);
@@ -651,11 +762,16 @@ void handleState() {
   int nl = leakActive() ? (int)((LEAK_PHASE_MS - min(LEAK_PHASE_MS, millis() - leakStartMs)) / 1000UL) : -1;
   unsigned long restRem = (!pumpOn && millis() - pumpOffSince < MIN_REST_MS) ? ((MIN_REST_MS - (millis() - pumpOffSince) + 999) / 1000) : 0;
   const char* ledColor = (fault != F_NONE || sensorFault) ? "red" : (leakActive() || manualValveClosed || !valveOpen || leakSuspected || excess() > 0) ? "amber" : (pumpOn ? "green_blink" : "green");
+  bool staOk = (WiFi.status() == WL_CONNECTED);
+  char staIp[20] = "";
+  if (staOk) strncpy(staIp, WiFi.localIP().toString().c_str(), sizeof(staIp) - 1);
+  char istStr[24] = "";
+  formatIstTime(istStr, sizeof(istStr));
   snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"staOk\":%d,\"staIp\":\"%s\",\"wssid\":\"%s\",\"wpassSet\":%d,\"mdns\":%d,\"ntp\":%d,\"time\":\"%s\",\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
 "\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, flowLpm, cons, dayOutletL, baseline(), ex,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, staOk, staIp, wifiSsid, wifiPass[0] != 0, mdnsStarted, ntpSynced, istStr, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
@@ -768,6 +884,37 @@ void handleCmd() {
 }
 
 void handleSet() {
+  if (server.hasArg("wclear") && server.arg("wclear") == "1") {
+    wifiSsid[0] = 0;
+    wifiPass[0] = 0;
+    prefs.putString("wssid", "");
+    prefs.putString("wpass", "");
+    WiFi.disconnect(false);
+    say("Wi-Fi credentials cleared");
+    addEvent("WIFI_CLEARED", "Stored router Wi-Fi credentials cleared.");
+    corsHeaders();
+    server.send(200, "text/plain", "Saved");
+    return;
+  }
+  if (server.hasArg("wssid")) {
+    String s = server.arg("wssid");
+    s.trim();
+    if (s.length() > 0) {
+      strncpy(wifiSsid, s.c_str(), sizeof(wifiSsid) - 1);
+      wifiSsid[sizeof(wifiSsid) - 1] = 0;
+      prefs.putString("wssid", wifiSsid);
+      if (server.hasArg("wpass")) {
+        String p = server.arg("wpass");
+        if (p.length() > 0) {
+          strncpy(wifiPass, p.c_str(), sizeof(wifiPass) - 1);
+          wifiPass[sizeof(wifiPass) - 1] = 0;
+          prefs.putString("wpass", wifiPass);
+        }
+      }
+      startSta();
+      addEvent("WIFI_SAVED", "Router Wi-Fi credentials updated.");
+    }
+  }
   Cfg n = cfg;
   if (server.hasArg("cap")) n.cap = server.arg("cap").toFloat();
   if (server.hasArg("emp")) n.emptyCm = server.arg("emp").toFloat();
@@ -809,7 +956,7 @@ void handleEvents() {
   uint8_t first = (eventNext + 50 - eventCount) % 50;
   for (uint8_t i = 0; i < eventCount; i++) {
     EventRecord &e = eventRing[(first + i) % 50];
-    int n = snprintf(out + used, sizeof(out) - used, "%s{\"t\":%lu,\"code\":\"%s\",\"text\":\"%s\"}", i ? "," : "", (unsigned long)e.t, e.code, e.text);
+    int n = snprintf(out + used, sizeof(out) - used, "%s{\"t\":%lu,\"ts\":%lu,\"code\":\"%s\",\"text\":\"%s\"}", i ? "," : "", (unsigned long)e.t, (unsigned long)e.epoch, e.code, e.text);
     if (n < 0 || (size_t)n >= sizeof(out) - used) break;
     used += n;
   }
@@ -878,9 +1025,11 @@ void setup() {
   lcd.init();
   lcd.backlight();
   lcd.print("JalSaathi");
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("JalSaathi", "12345678");
   WiFi.setSleep(false);
+  mdnsStarted = MDNS.begin("jalsaathi");
+  startSta();
   server.on("/", []() {
     corsHeaders(); server.sendHeader("Content-Encoding", "gzip"); server.send_P(200, "text/html", (PGM_P)JALSAATHI_UI_GZIP, JALSAATHI_UI_GZIP_SIZE);
   }
@@ -908,6 +1057,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  networkTask();
   sensorTask();
   flowTask();
   dayTask();
