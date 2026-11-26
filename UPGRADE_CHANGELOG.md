@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `BASELINE-PRE-UPGRADE` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-1-FLOW-ACCOUNTING` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -18,5 +18,22 @@
 | **Limitations** | `arduino-cli` / `pio` not installed in PATH; firmware compilation will be verified via syntax/structure checks unless an ESP32 toolchain is available. No physical ESP32 hardware connected. |
 | **Git checkpoint** | Branch `upgrade/jalsaathi-controlled`, tag `BASELINE-PRE-UPGRADE` |
 | **Rollback** | `git checkout main` (or `git reset --hard BASELINE-PRE-UPGRADE` on upgrade branch if needed before further commits) |
+
+---
+
+## Phase 1 — Sensor and Water Accounting Correction
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 1 — Sensor and Water Accounting Correction |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Updated `flowTask()` to count YF-S201 pulses continuously regardless of `pumpOn` into `dayOutletL` / `dayPulses`; replaced `dayPumped - deltaV` formula with direct `dayOutletL` metered outlet withdrawal; added `outlet` and `dpls` fields to `/api/state` and `outlet` to `/api/history`; updated `persistDay()` to skip redundant NVS flash writes; added 5 s stale-reading timeout and zero-span guard in `sensorTask()`/`updateLevel()`; preserved `dayOutletL` when `ppl` calibration changes; updated `pages.js` and regenerated `index_html.h`. |
+| **Reason** | Flow sensor is located at tank outlet (`Tank -> YF-S201 -> Solenoid -> Distribution`), not pump outlet. |
+| **Verification** | `python tools/build_ui_header.py`, `node --check` on frontend JS files, Python unit verification of pulse accumulation (pump ON/OFF), calibration preservation, cost formula, and ultrasonic level calculation. |
+| **Limitations** | Firmware not compiled with ESP32 toolchain (`arduino-cli` not in PATH); physical YF-S201 and JSN-SR04T hardware not tested. |
+| **Git checkpoint** | Tag `PHASE-1-FLOW-ACCOUNTING` |
+| **Rollback** | `git revert --no-edit HEAD` |
 
 ---

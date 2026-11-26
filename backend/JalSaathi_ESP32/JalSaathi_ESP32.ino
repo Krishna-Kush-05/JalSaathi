@@ -67,14 +67,20 @@ float lastVol = 0;   // last valid stored volume (litres), keeps accounting stab
 bool dayInit = false;
 unsigned long dayStartMs = 0;
 
-float dayStartVol = 0, dayPumped = 0;
+float dayOutletL = 0;
+uint32_t dayPulses = 0;
 int overflowStops = 0;
 uint32_t runSecondsToday = 0, cyclesToday = 0;
 
 bool abnormalRecorded = false;
 unsigned long lastPersistMs = 0, lastHistoryMs = 0;
+unsigned long lastValidSensorMs = 0;
 
-float historyPumpedBase = 0;
+float historyOutletBase = 0;
+float lastPersistedOutletL = -1;
+uint32_t lastPersistedRunSec = 0, lastPersistedCycles = 0;
+int lastPersistedOvf = -1;
+bool lastPersistedAbn = false;
 
 struct EventRecord {
   uint32_t t;
@@ -84,7 +90,7 @@ struct EventRecord {
 uint8_t eventCount = 0, eventNext = 0;
 
 struct HistoryRecord {
-  float level, flow, pumped;
+  float level, flow, outlet;
 } historyRing[120];
 uint8_t historyCount = 0, historyNext = 0;
 
@@ -118,7 +124,7 @@ void addEvent(const char* code, const char* text) {
   if (eventCount < 50) eventCount++;
 }
 
-void persistDay();
+void persistDay(bool force = false);
 
 void relayWrite(int pin, bool on) {
   digitalWrite(pin, on ? (RELAY_ACTIVE_LOW ? LOW : HIGH) : (RELAY_ACTIVE_LOW ? HIGH : LOW));
@@ -153,15 +159,20 @@ void loadCfg() {
   cfg.tariff = prefs.getFloat("tar", cfg.tariff);
   cfg.ppl = prefs.getFloat("ppl", cfg.ppl);
   cfg.res = prefs.getInt("res", cfg.res);
-  dayPumped = prefs.getFloat("dp", 0);
+  dayOutletL = prefs.getFloat("dol", 0);
+  dayPulses = prefs.getUInt("dpls", 0);
   overflowStops = prefs.getInt("ovf", 0);
   cyclesToday = prefs.getUInt("cyc", 0);
   runSecondsToday = prefs.getUInt("run", 0);
-  dayStartVol = prefs.getFloat("dsv", 0);
   uint32_t elapsed = prefs.getUInt("elapsed", 0);
   abnormalRecorded = prefs.getBool("abn", false);
   dayInit = prefs.getBool("init", false);
   dayStartMs = millis() - (unsigned long)elapsed * 1000UL;
+  lastPersistedOutletL = dayOutletL;
+  lastPersistedRunSec = runSecondsToday;
+  lastPersistedCycles = cyclesToday;
+  lastPersistedOvf = overflowStops;
+  lastPersistedAbn = abnormalRecorded;
 }
 
 void saveCfg() {
@@ -174,16 +185,31 @@ void saveCfg() {
   prefs.putInt("res", cfg.res);
 }
 
-void persistDay() {
+void persistDay(bool force = false) {
   if (!dayInit) return;
-  prefs.putFloat("dp", dayPumped);
+  bool changed = force ||
+    fabsf(dayOutletL - lastPersistedOutletL) >= 0.05f ||
+    runSecondsToday != lastPersistedRunSec ||
+    cyclesToday != lastPersistedCycles ||
+    overflowStops != lastPersistedOvf ||
+    abnormalRecorded != lastPersistedAbn;
+  if (!changed) {
+    lastPersistMs = millis();
+    return;
+  }
+  prefs.putFloat("dol", dayOutletL);
+  prefs.putUInt("dpls", dayPulses);
   prefs.putInt("ovf", overflowStops);
   prefs.putUInt("cyc", cyclesToday);
   prefs.putUInt("run", runSecondsToday);
-  prefs.putFloat("dsv", dayStartVol);
   prefs.putUInt("elapsed", (millis() - dayStartMs) / 1000UL);
   prefs.putBool("abn", abnormalRecorded);
   prefs.putBool("init", true);
+  lastPersistedOutletL = dayOutletL;
+  lastPersistedRunSec = runSecondsToday;
+  lastPersistedCycles = cyclesToday;
+  lastPersistedOvf = overflowStops;
+  lastPersistedAbn = abnormalRecorded;
   lastPersistMs = millis();
 }
 
@@ -216,31 +242,41 @@ float median5() {
 }
 
 void updateLevel() {
-  levelPct = constrain((cfg.emptyCm - distCm) / (cfg.emptyCm - cfg.fullCm) * 100.0f, 0.0f, 100.0f);
+  float span = cfg.emptyCm - cfg.fullCm;
+  if (span <= 0) {
+    levelPct = -1;
+    return;
+  }
+  levelPct = constrain((cfg.emptyCm - distCm) / span * 100.0f, 0.0f, 100.0f);
   lastVol = levelPct / 100.0f * cfg.cap;
 }
 
 void sensorTask() {
   static unsigned long last = 0;
-  if (millis() - last < 300) return;
-  last = millis();
+  unsigned long now = millis();
+  if (now - last < 300) return;
+  last = now;
   float c = readCm();
   if (c >= MIN_VALID_CM && c <= cfg.emptyCm + 10) {
     bool wasFault = sensorFault;
     badReads = 0;
     sensorFault = false;
+    lastValidSensorMs = now;
     if (wasFault) addEvent("SENSOR_OK", "Level sensor readings are valid again.");
     distBuf[distIdx] = c;
     distIdx = (distIdx + 1) % 5;
     if (distN < 5) distN++;
   }
-  else if (++badReads >= 5) {
-    if (!sensorFault) addEvent("SENSOR_FAULT", "Level sensor reading is invalid.");
-    sensorFault = true;
-    distN = 0;
-    distIdx = 0;
-    levelPct = -1;
-    distCm = 0;
+  else {
+    badReads++;
+    if (badReads >= 5 || (lastValidSensorMs > 0 && now - lastValidSensorMs > 5000UL)) {
+      if (!sensorFault) addEvent("SENSOR_FAULT", "Level sensor reading is invalid or stale.");
+      sensorFault = true;
+      distN = 0;
+      distIdx = 0;
+      levelPct = -1;
+      distCm = 0;
+    }
   }
   if (!sensorFault && distN >= 3) {
     distCm = median5();
@@ -260,12 +296,14 @@ void flowTask() {
   lastPulses = p;
   if (d > 0) {
     lastFlowMs = now;
-    if (pumpOn) dayPumped += d / cfg.ppl;
+    dayPulses += d;
+    if (cfg.ppl > 0) dayOutletL += (float)d / cfg.ppl;
   }
   static uint32_t acc = 0;
   acc += d;
   if (now - last1s >= 1000) {
-    flowLpm = acc / cfg.ppl * 60.0f * 1000.0f / (now - last1s);
+    unsigned long dt = now - last1s;
+    flowLpm = (cfg.ppl > 0 && dt > 0) ? ((float)acc / cfg.ppl * 60.0f * 1000.0f / dt) : 0.0f;
     acc = 0;
     last1s = now;
   }
@@ -273,27 +311,24 @@ void flowTask() {
 
 // ---------- Accounting ----------
 void resetDayTotals() {
-  dayInit = levelPct >= 0;
+  dayInit = true;
   dayStartMs = millis();
-  dayStartVol = lastVol;
-  dayPumped = 0;
-  historyPumpedBase = 0;
+  dayOutletL = 0;
+  dayPulses = 0;
+  historyOutletBase = 0;
   overflowStops = 0;
   cyclesToday = 0;
   runSecondsToday = 0;
   abnormalRecorded = false;
-  persistDay();
+  persistDay(true);
 }
 
 void dayTask() {
-  if (levelPct < 0) return;
   if (!dayInit || millis() - dayStartMs > 86400000UL) resetDayTotals();
 }
 
 float consumption() {
-  if (!dayInit) return 0;
-  float c = dayPumped - (volNow() - dayStartVol);
-  return c < 0 ? 0 : c;
+  return dayOutletL;
 }
 
 float baseline() {
@@ -308,9 +343,9 @@ float excess() {
 void accountingTask() {
   if (dayInit && !abnormalRecorded && consumption() > baseline()) {
     abnormalRecorded = true;
-    addEvent("ABNORMAL_CROSSED", "Abnormal consumption crossed the expected baseline.");
+    addEvent("ABNORMAL_CROSSED", "Abnormal outlet withdrawal crossed the expected baseline.");
   }
-  if (dayInit && millis() - lastPersistMs >= 300000UL) persistDay();
+  if (dayInit && millis() - lastPersistMs >= 300000UL) persistDay(false);
 }
 
 void historyTask() {
@@ -319,8 +354,8 @@ void historyTask() {
   HistoryRecord &h = historyRing[historyNext];
   h.level = levelPct;
   h.flow = flowLpm;
-  h.pumped = max(0.0f, dayPumped - historyPumpedBase);
-  historyPumpedBase = dayPumped;
+  h.outlet = max(0.0f, dayOutletL - historyOutletBase);
+  historyOutletBase = dayOutletL;
   historyNext = (historyNext + 1) % 120;
   if (historyCount < 120) historyCount++;
 }
@@ -426,14 +461,14 @@ void handleState() {
   float cons = consumption(), ex = excess();
   int nl = nightActive ? (int)((NIGHT_CHECK_MS - (millis() - nightStartMs)) / 1000) : -1;
   snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"fault\":%d,\"sf\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
-"\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu,\"pumped\":%.1f}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, (int)fault, sensorFault, flowLpm, cons, baseline(), ex,
+"\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
+  levelPct, cfg.cap, pumpOn, autoMode, (int)fault, sensorFault, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, distCm, (int)fault,
-  (unsigned long)totalPulse, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
-  (unsigned long)cyclesToday, (unsigned long)(millis() / 1000UL), dayPumped);
+  (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
+  (unsigned long)cyclesToday, (unsigned long)(millis() / 1000UL));
   corsHeaders();
   server.send(200, "application/json", b);
 }
@@ -556,9 +591,9 @@ void handleHistory() {
     if (n < 0 || (size_t)n >= sizeof(out) - used) break;
     used += n;
   }
-  used += snprintf(out + used, sizeof(out) - used, "],\"pumped\":[");
+  used += snprintf(out + used, sizeof(out) - used, "],\"outlet\":[");
   for (uint8_t i = 0; i < historyCount; i++) {
-    int n = snprintf(out + used, sizeof(out) - used, "%s%.2f", i ? "," : "", historyRing[(first + i) % 120].pumped);
+    int n = snprintf(out + used, sizeof(out) - used, "%s%.2f", i ? "," : "", historyRing[(first + i) % 120].outlet);
     if (n < 0 || (size_t)n >= sizeof(out) - used) break;
     used += n;
   }
@@ -588,7 +623,7 @@ void setup() {
   pinMode(FLOW_PIN, INPUT);
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), onPulse, FALLING);
   loadCfg();
-  historyPumpedBase = dayPumped;
+  historyOutletBase = dayOutletL;
   Wire.begin(SDA_PIN, SCL_PIN);
   lcd.init();
   lcd.backlight();

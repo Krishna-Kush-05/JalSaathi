@@ -192,7 +192,7 @@
         '<section class="tiles-grid">' +
           '<div class="card"><div class="muted">Pump run time</div><div class="kpi-val num" data-bind="run">—</div></div>' +
           '<div class="card"><div class="muted">Pump cycles</div><div class="kpi-val num" data-bind="cyc">—</div></div>' +
-          '<div class="card"><div class="muted">Litres pumped</div><div class="kpi-val num" data-bind="pumped">—</div></div>' +
+          '<div class="card"><div class="muted">Metered outlet</div><div class="kpi-val num" data-bind="outlet">—</div></div>' +
           '<div class="card"><div class="muted">Overflows prevented</div><div class="kpi-val num" data-bind="ovf">—</div></div>' +
         '</section>' +
         '<section class="two-col">' +
@@ -224,7 +224,7 @@
       const b = function (k) { return root.querySelector('[data-bind="' + k + '"]'); };
       if (b('run')) b('run').textContent = h.dur(s.run);
       if (b('cyc')) b('cyc').textContent = Math.round(s.cyc);
-      if (b('pumped')) b('pumped').textContent = Math.round(s.pumped) + ' L';
+      if (b('outlet')) b('outlet').textContent = Math.round(s.outlet != null ? s.outlet : s.cons) + ' L';
       if (b('ovf')) b('ovf').textContent = Math.round(s.ovf);
       if (b('cc')) b('cc').textContent = h.inr(s.cc);
       if (b('ce')) b('ce').textContent = h.inr(s.ce);
@@ -246,9 +246,9 @@
       if (!store.history404 && store.history && store.history.n) {
         const hist = store.history;
         const iv = hist.interval_s || 30;
-        const pData = (hist.pumped || []).map(function (v) { return Math.max(0, Number(v) || 0); });
+        const pData = (hist.outlet || hist.pumped || []).map(function (v) { return Math.max(0, Number(v) || 0); });
         JS.renderChart(root.querySelector('#rep-pump-chart'), {
-          title: 'Litres pumped per interval',
+          title: 'Outlet withdrawal per interval',
           sig: JSON.stringify(pData),
           type: 'bar',
           unit: 'L / interval',
@@ -277,7 +277,8 @@
     ];
     const hist = store.history;
     if (hist && hist.n) {
-      for (let i = 0; i < hist.n; i++) rows.push([i + 1, hist.lvl[i], hist.flow[i], hist.pumped[i]]);
+      const hOut = hist.outlet || hist.pumped || [];
+      for (let i = 0; i < hist.n; i++) rows.push([i + 1, hist.lvl[i], hist.flow[i], hOut[i]]);
     }
     const csv = rows.map(function (r) {
       return r.map(function (c) { return '"' + String(c == null ? '' : c).replace(/"/g, '""') + '"'; }).join(',');
