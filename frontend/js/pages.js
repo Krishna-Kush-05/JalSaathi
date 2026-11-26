@@ -417,7 +417,7 @@
         prevEl.textContent = Math.round(emp > ful ? Math.max(0, Math.min(100, ((emp - s.dist) / (emp - ful)) * 100)) : 0) + '%';
       }
       const saveBtn = root.querySelector('#s-save');
-      if (saveBtn) saveBtn.disabled = store.conn === 'crit';
+      if (saveBtn) saveBtn.disabled = store.conn === 'crit' || JS.isRemoteViewOnly();
     }
   };
 })();

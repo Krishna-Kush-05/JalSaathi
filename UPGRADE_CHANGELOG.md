@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-5-NETWORK-TIME` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-6-MQTT` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -102,6 +102,23 @@
 | **Verification** | Python source verification of `WIFI_AP_STA`, mDNS, IST NTP offset (19800 s), and absence of `wifiPass` in `handleState()`. |
 | **Limitations** | Router association, mDNS resolution, and live NTP sync require physical ESP32 + 2.4 GHz Wi-Fi network. |
 | **Git checkpoint** | Tag `PHASE-5-NETWORK-TIME` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 6 — MQTT and Hosted Dashboard Connection
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 6 — MQTT and Hosted Dashboard Connection |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `frontend/js/app.js`, `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Added optional TLS MQTT publisher (`ENABLE_MQTT 0` by default, `WiFiClientSecure` + `PubSubClient` placeholders, Last Will `offline`/`online` on `jalsaathi/<id>/status`, retained `state`, and `events` publishing, no command subscription); added zero-dependency read-only MQTT-over-WebSocket (`wss://`) subscriber in `app.js` with 15 s stale/offline detection and strict `isRemoteViewOnly()` enforcement disabling all pump/valve/settings mutations in hosted MQTT mode; regenerated `index_html.h`. |
+| **Reason** | Enable read-only live telemetry on the hosted HTTPS dashboard without exposing publisher/admin credentials or remote control. |
+| **Verification** | `python tools/build_ui_header.py`, `node --check` on JS files, Python verification of `ENABLE_MQTT 0`, no hardcoded broker credentials, no MQTT command subscriptions, and `wss://` + view-only enforcement in `app.js`. |
+| **Limitations** | Live TLS/WSS broker connection not tested without an external MQTT broker and ESP32 hardware. |
+| **Git checkpoint** | Tag `PHASE-6-MQTT` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---

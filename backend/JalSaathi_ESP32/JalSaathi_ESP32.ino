@@ -10,6 +10,14 @@
 #include <LiquidCrystal_I2C.h>
 #include <time.h>
 
+// Optional secure MQTT telemetry (disabled by default so core firmware compiles without PubSubClient).
+// To enable: install "PubSubClient", set ENABLE_MQTT to 1, and configure broker/TLS placeholders below.
+#define ENABLE_MQTT 0
+#if ENABLE_MQTT
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#endif
+
 #include "index_html.h"
 
 // ---------- Pins ----------
@@ -104,6 +112,21 @@ char wifiPass[65] = "";
 bool mdnsStarted = false;
 unsigned long lastWifiTryMs = 0;
 
+// ---------- Optional MQTT Telemetry (TLS, disabled by default) ----------
+bool mqttConnected = false;
+#if ENABLE_MQTT
+const char* MQTT_BROKER_HOST = "YOUR_MQTT_BROKER_HOST";
+const uint16_t MQTT_BROKER_PORT = 8883;
+const char* MQTT_DEVICE_ID = "jalsaathi-01";
+const char* MQTT_USER = "YOUR_DEVICE_PUBLISHER_USER";
+const char* MQTT_PASS = "YOUR_DEVICE_PUBLISHER_PASS";
+// Supply your broker's Root CA PEM certificate here for TLS verification:
+const char* MQTT_ROOT_CA = nullptr;
+WiFiClientSecure mqttTlsClient;
+PubSubClient mqttClient(mqttTlsClient);
+unsigned long lastMqttTryMs = 0, lastMqttPubMs = 0;
+#endif
+
 struct HistoryRecord {
   float level, flow, outlet;
 } historyRing[120];
@@ -183,6 +206,20 @@ void formatIstTime(char* buf, size_t len) {
     tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
 }
 
+void buildStateJson(char* b, size_t len);
+
+void mqttPublishEvent(const char* code, const char* text, uint32_t t, uint32_t epoch) {
+#if ENABLE_MQTT
+  if (!mqttClient.connected()) return;
+  char topic[64], payload[200];
+  snprintf(topic, sizeof(topic), "jalsaathi/%s/events", MQTT_DEVICE_ID);
+  snprintf(payload, sizeof(payload), "{\"t\":%lu,\"ts\":%lu,\"code\":\"%s\",\"text\":\"%s\"}", (unsigned long)t, (unsigned long)epoch, code, text);
+  mqttClient.publish(topic, payload, false);
+#else
+  (void)code; (void)text; (void)t; (void)epoch;
+#endif
+}
+
 void addEvent(const char* code, const char* text) {
   EventRecord &e = eventRing[eventNext];
   e.t = millis() / 1000UL;
@@ -193,6 +230,7 @@ void addEvent(const char* code, const char* text) {
   e.text[sizeof(e.text) - 1] = 0;
   eventNext = (eventNext + 1) % 50;
   if (eventCount < 50) eventCount++;
+  mqttPublishEvent(e.code, e.text, e.t, e.epoch);
 }
 
 void persistDay(bool force = false);
@@ -646,6 +684,42 @@ void networkTask() {
     }
   }
 }
+
+void mqttTask() {
+#if ENABLE_MQTT
+  if (WiFi.status() != WL_CONNECTED) {
+    mqttConnected = false;
+    return;
+  }
+  unsigned long now = millis();
+  if (!mqttClient.connected()) {
+    mqttConnected = false;
+    if (now - lastMqttTryMs < 10000UL) return;
+    lastMqttTryMs = now;
+    if (MQTT_ROOT_CA) mqttTlsClient.setCACert(MQTT_ROOT_CA);
+    mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
+    mqttClient.setBufferSize(1300);
+    char willTopic[64];
+    snprintf(willTopic, sizeof(willTopic), "jalsaathi/%s/status", MQTT_DEVICE_ID);
+    if (mqttClient.connect(MQTT_DEVICE_ID, MQTT_USER, MQTT_PASS, willTopic, 0, true, "offline")) {
+      mqttConnected = true;
+      mqttClient.publish(willTopic, "online", true);
+    }
+    return;
+  }
+  mqttConnected = true;
+  mqttClient.loop();
+  if (now - lastMqttPubMs >= 5000UL) {
+    lastMqttPubMs = now;
+    static char jb[1300];
+    char topic[64];
+    buildStateJson(jb, sizeof(jb));
+    snprintf(topic, sizeof(topic), "jalsaathi/%s/state", MQTT_DEVICE_ID);
+    mqttClient.publish(topic, jb, true);
+  }
+#endif
+}
+
 const char* alertText() {
   if (fault == F_FILL_FAIL) return "FAULT: Possible Filling Failure - check sump, pump or plumbing";
   if (fault == F_TIMEOUT) return "FAULT: Pump ran too long without filling";
@@ -752,8 +826,7 @@ void corsHeaders() {
   server.sendHeader("Cache-Control", "no-store");
 }
 
-void handleState() {
-  static char b[1200];
+void buildStateJson(char* b, size_t len) {
   uint32_t totalPulse;
   portENTER_CRITICAL(&mux);
   totalPulse = pulses;
@@ -767,15 +840,20 @@ void handleState() {
   if (staOk) strncpy(staIp, WiFi.localIP().toString().c_str(), sizeof(staIp) - 1);
   char istStr[24] = "";
   formatIstTime(istStr, sizeof(istStr));
-  snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"staOk\":%d,\"staIp\":\"%s\",\"wssid\":\"%s\",\"wpassSet\":%d,\"mdns\":%d,\"ntp\":%d,\"time\":\"%s\",\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+  snprintf(b, len,
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"staOk\":%d,\"staIp\":\"%s\",\"wssid\":\"%s\",\"wpassSet\":%d,\"mdns\":%d,\"ntp\":%d,\"time\":\"%s\",\"mqttEn\":%d,\"mqttOk\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
 "\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, staOk, staIp, wifiSsid, wifiPass[0] != 0, mdnsStarted, ntpSynced, istStr, flowLpm, cons, dayOutletL, baseline(), ex,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, staOk, staIp, wifiSsid, wifiPass[0] != 0, mdnsStarted, ntpSynced, istStr, ENABLE_MQTT, mqttConnected, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
   (unsigned long)cyclesToday, (unsigned long)(millis() / 1000UL));
+}
+
+void handleState() {
+  static char b[1300];
+  buildStateJson(b, sizeof(b));
   corsHeaders();
   server.send(200, "application/json", b);
 }
@@ -1058,6 +1136,7 @@ void setup() {
 void loop() {
   server.handleClient();
   networkTask();
+  mqttTask();
   sensorTask();
   flowTask();
   dayTask();

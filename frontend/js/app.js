@@ -18,11 +18,32 @@
     addr: (function () {
       try { return localStorage.getItem('js_addr') || ''; } catch (_) { return ''; }
     })(),
+    mqttUrl: (function () {
+      try { return localStorage.getItem('js_mqtt_url') || ''; } catch (_) { return ''; }
+    })(),
+    mqttTopic: (function () {
+      try { return localStorage.getItem('js_mqtt_topic') || 'jalsaathi/jalsaathi-01'; } catch (_) { return 'jalsaathi/jalsaathi-01'; }
+    })(),
+    mqttUser: (function () {
+      try { return localStorage.getItem('js_mqtt_user') || ''; } catch (_) { return ''; }
+    })(),
+    mqttPass: (function () {
+      try { return localStorage.getItem('js_mqtt_pass') || ''; } catch (_) { return ''; }
+    })(),
+    mqttOffline: false,
     route: 'overview'
   });
 
+  JS.isMqtt = function () {
+    return JS.mode === 'HOSTED' && !!store.mqttUrl && !store.addr;
+  };
+
+  JS.isRemoteViewOnly = function () {
+    return JS.isMqtt();
+  };
+
   JS.isDemo = function () {
-    return JS.mode === 'HOSTED' && !!JS.demo && !store.addr;
+    return JS.mode === 'HOSTED' && !!JS.demo && !store.addr && !store.mqttUrl;
   };
 
   const h = (JS.h = {
@@ -147,6 +168,152 @@
   let pollTimer = null;
   let stateInFlight = false;
   let lastAux = 0;
+  let mqttWs = null;
+  let mqttPingTimer = null;
+  let mqttStaleTimer = null;
+
+  function mqttStr(str) {
+    const b = new TextEncoder().encode(str || '');
+    const out = new Uint8Array(2 + b.length);
+    out[0] = (b.length >> 8) & 0xff;
+    out[1] = b.length & 0xff;
+    out.set(b, 2);
+    return out;
+  }
+
+  function mqttRemLen(len) {
+    const out = [];
+    do {
+      let d = len % 128;
+      len = Math.floor(len / 128);
+      if (len > 0) d |= 128;
+      out.push(d);
+    } while (len > 0);
+    return new Uint8Array(out);
+  }
+
+  function mqttConcat(parts) {
+    let total = 0;
+    parts.forEach(function (p) { total += p.length; });
+    const out = new Uint8Array(total);
+    let off = 0;
+    parts.forEach(function (p) { out.set(p, off); off += p.length; });
+    return out;
+  }
+
+  function mqttConnectPkt(cid, user, pass) {
+    let flags = 0x02;
+    const payload = [mqttStr(cid)];
+    if (user) { flags |= 0x80; payload.push(mqttStr(user)); }
+    if (pass) { flags |= 0x40; payload.push(mqttStr(pass)); }
+    const vh = new Uint8Array([0, 4, 77, 81, 84, 84, 4, flags, 0, 30]);
+    const body = mqttConcat([vh].concat(payload));
+    return mqttConcat([new Uint8Array([0x10]), mqttRemLen(body.length), body]);
+  }
+
+  function mqttSubPkt(topics) {
+    const vh = new Uint8Array([0, 1]);
+    const pl = [];
+    topics.forEach(function (t) { pl.push(mqttStr(t)); pl.push(new Uint8Array([0])); });
+    const body = mqttConcat([vh].concat(pl));
+    return mqttConcat([new Uint8Array([0x82]), mqttRemLen(body.length), body]);
+  }
+
+  function handleMqttFrame(buf) {
+    const u = new Uint8Array(buf);
+    let idx = 0;
+    while (idx < u.length) {
+      const hdr = u[idx++];
+      let mult = 1, rem = 0, b = 0;
+      do {
+        if (idx >= u.length) return;
+        b = u[idx++];
+        rem += (b & 127) * mult;
+        mult *= 128;
+      } while ((b & 128) !== 0);
+      const end = idx + rem;
+      if (end > u.length) return;
+      const type = hdr >> 4;
+      if (type === 2) {
+        const prefix = store.mqttTopic.replace(/\/+$/, '');
+        if (mqttWs && mqttWs.readyState === 1) {
+          mqttWs.send(mqttSubPkt([prefix + '/state', prefix + '/status', prefix + '/events']));
+        }
+      } else if (type === 3) {
+        const tlen = (u[idx] << 8) | u[idx + 1];
+        const dec = new TextDecoder();
+        const topic = dec.decode(u.slice(idx + 2, idx + 2 + tlen));
+        let pStart = idx + 2 + tlen;
+        if ((hdr & 0x06) > 0) pStart += 2;
+        const msg = dec.decode(u.slice(pStart, end));
+        if (topic.endsWith('/state')) {
+          try {
+            store.state = JSON.parse(msg);
+            store.lastOk = Date.now();
+            store.fails = 0;
+            store.conn = store.mqttOffline ? 'crit' : 'ok';
+            const st = JS.status(store.state);
+            document.title = 'JalSaathi — ' + st.title;
+          } catch (_) {}
+        } else if (topic.endsWith('/status')) {
+          store.mqttOffline = (msg.trim() === 'offline');
+          if (store.mqttOffline) store.conn = 'crit';
+        } else if (topic.endsWith('/events')) {
+          try {
+            const ev = JSON.parse(msg);
+            store.events = (store.events || []).concat([ev]).slice(-50);
+          } catch (_) {}
+        }
+        updateConnUI();
+        const page = JS.pages[store.route];
+        if (page && page.update) page.update();
+      }
+      idx = end;
+    }
+  }
+
+  JS.connectMqtt = function () {
+    if (mqttWs) { try { mqttWs.close(); } catch (_) {} mqttWs = null; }
+    clearInterval(mqttPingTimer);
+    clearInterval(mqttStaleTimer);
+    if (!JS.isMqtt()) return;
+    if (!/^wss:\/\//i.test(store.mqttUrl)) {
+      store.conn = 'crit';
+      updateConnUI();
+      h.toast('Hosted MQTT requires a secure wss:// WebSocket URL');
+      return;
+    }
+    store.conn = 'connecting';
+    updateConnUI();
+    try {
+      mqttWs = new WebSocket(store.mqttUrl, 'mqtt');
+      mqttWs.binaryType = 'arraybuffer';
+      mqttWs.onopen = function () {
+        const cid = 'js_web_' + Math.random().toString(16).slice(2, 8);
+        mqttWs.send(mqttConnectPkt(cid, store.mqttUser, store.mqttPass));
+        mqttPingTimer = setInterval(function () {
+          if (mqttWs && mqttWs.readyState === 1) mqttWs.send(new Uint8Array([0xc0, 0x00]));
+        }, 20000);
+        mqttStaleTimer = setInterval(function () {
+          if (store.lastOk && Date.now() - store.lastOk > 15000) {
+            store.conn = 'crit';
+            updateConnUI();
+          }
+        }, 5000);
+      };
+      mqttWs.onmessage = function (ev) { handleMqttFrame(ev.data); };
+      mqttWs.onerror = function () { store.conn = 'crit'; updateConnUI(); };
+      mqttWs.onclose = function () {
+        clearInterval(mqttPingTimer);
+        store.conn = 'crit';
+        updateConnUI();
+        if (JS.isMqtt()) setTimeout(JS.connectMqtt, 5000);
+      };
+    } catch (_) {
+      store.conn = 'crit';
+      updateConnUI();
+    }
+  };
 
   function updateConnUI() {
     const label = store.conn === 'ok' ? 'Connected' : store.conn === 'warn' ? 'Reconnecting' : store.conn === 'crit' ? 'Offline' : 'Connecting';
@@ -177,6 +344,7 @@
   }
 
   async function pollOnce(forceAux) {
+    if (JS.isMqtt()) return;
     if (stateInFlight || document.hidden) return;
     stateInFlight = true;
     try {
@@ -213,6 +381,10 @@
   };
 
   JS.cmd = async function (action) {
+    if (JS.isRemoteViewOnly()) {
+      h.toast('View-only in hosted MQTT mode; control pump and valve locally.');
+      return;
+    }
     if (store.cmdBusy || store.conn === 'crit') return;
     store.cmdBusy = true;
     const page = JS.pages[store.route];
@@ -389,7 +561,7 @@
         bar.classList.toggle('warn', s.exc > 0);
       }
 
-      const off = store.conn === 'crit' || store.cmdBusy;
+      const off = store.conn === 'crit' || store.cmdBusy || JS.isRemoteViewOnly();
       const bAuto = root.querySelector('#btn-auto');
       const bMan = root.querySelector('#btn-manual');
       const bPump = root.querySelector('#btn-pump');
@@ -404,7 +576,8 @@
       }
       const restActive = !s.pump && (s.rest > 0);
       const pumpBlocked = off || (!s.pump && (!!s.fault || unknown || s.lvl >= 90 || s.night >= 0 || restActive));
-      const pumpWhy = store.conn === 'crit' ? 'Controller offline'
+      const pumpWhy = JS.isRemoteViewOnly() ? 'View-only in hosted MQTT mode; control locally'
+        : store.conn === 'crit' ? 'Controller offline'
         : s.pump ? ''
         : s.fault ? 'Clear fault first'
         : unknown ? 'Sensor fault active'
@@ -493,6 +666,7 @@
     });
     window.addEventListener('hashchange', route);
     route();
-    JS.pollNow(true);
+    if (JS.isMqtt()) JS.connectMqtt();
+    else JS.pollNow(true);
   });
 })();
