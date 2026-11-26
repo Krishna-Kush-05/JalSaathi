@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-3-VALVE-LEAK-LOGIC` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `PHASE-4-LOCAL-INDICATORS` (on branch `upgrade/jalsaathi-controlled`)
 
 ---
 
@@ -68,6 +68,23 @@
 | **Verification** | Python verification of NC/NO valve polarity + active-LOW/HIGH relay truth table and state machine transitions. |
 | **Limitations** | Physical solenoid valve and 3-minute timed run not tested on ESP32 hardware. |
 | **Git checkpoint** | Tag `PHASE-3-VALVE-LEAK-LOGIC` |
+| **Rollback** | `git revert --no-edit HEAD` |
+
+---
+
+## Phase 4 — LED, Buzzer and LCD
+
+| Field | Details |
+|---|---|
+| **Phase** | Phase 4 — LED, Buzzer and LCD |
+| **Status** | PASS |
+| **Date** | 2026-11-26 |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `UPGRADE_CHANGELOG.md` |
+| **Changes** | Added 3-LED priority control (`GREEN_LED_PIN` 15, `AMBER_LED_PIN` 2, `RED_LED_PIN` 4) with `ledTask()`; added non-blocking `buzzerTask()` supporting active and configurable passive buzzer (`pbz`) for power-up (1 short), valve change (1 short), full tank (2 short), abnormal baseline crossed once/day (1 long), leak investigation result (3 long), and blocking fault (repeating); added `mute` command (`ALARM_MUTED`/`ALARM_UNMUTED`) that silences buzzer without disabling fault detection; updated `localTask()` to cycle 3 LCD pages every 3 s (level/pump/mode, outlet L/flow L/min, status/valve/network); exposed `mute`, `pbz`, `led` in `/api/state`. |
+| **Reason** | Provide clear local hardware status, non-blocking audio alerts with mute, and dynamic 3-page LCD water accounting. |
+| **Verification** | Python truth-table verification of LED priority hierarchy (Red > Amber > Green blink > Green, and normal outlet flow while pump OFF stays Green). |
+| **Limitations** | Physical LEDs, buzzer (active/passive), and 16x2 I2C LCD not tested on ESP32 hardware. |
+| **Git checkpoint** | Tag `PHASE-4-LOCAL-INDICATORS` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---

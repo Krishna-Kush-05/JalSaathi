@@ -15,7 +15,10 @@
 #define ECHO_PIN        18   // via 5V->3.3V divider
 #define FLOW_PIN        34   // input-only pin: needs external 10k pull-up to 3.3V (+ divider if sensor powered at 5V)
 #define PUMP_RELAY_PIN  27
-#define SOLENOID_RELAY_PIN 26  // unused: held OFF so a connected valve stays closed
+#define SOLENOID_RELAY_PIN 26
+#define GREEN_LED_PIN   15   // boot-strapping pin: wire LED+resistor to GND (active HIGH)
+#define AMBER_LED_PIN   2    // boot-strapping pin: wire LED+resistor to GND (active HIGH)
+#define RED_LED_PIN     4
 #define BUZZER_PIN      21
 #define SDA_PIN         23
 #define SCL_PIN         22
@@ -34,7 +37,7 @@ const float NIGHT_DROP_PCT = 5;                           // idle drop above thi
 struct Cfg {
   float cap=20, emptyCm=50, fullCm=25, lpcd=135, tariff=30, ppl=450;
   int res=4, fillGrace=30;
-  bool valveNC=true, solActiveLow=true, schedLeak=false;
+  bool valveNC=true, solActiveLow=true, schedLeak=false, passiveBuzzer=false;
 } cfg;
 
 Preferences prefs;
@@ -113,7 +116,29 @@ void IRAM_ATTR onPulse() {
   portEXIT_CRITICAL_ISR(&mux);
 }
 
-// ---------- Helpers ----------
+bool alarmMuted = false;
+uint8_t beepRem = 0;
+bool beepState = false;
+unsigned long beepOnMs = 120, beepOffMs = 100, beepStepMs = 0;
+
+void triggerBeep(uint8_t count, unsigned long onMs, unsigned long offMs) {
+  if (alarmMuted) return;
+  beepRem = count;
+  beepOnMs = onMs;
+  beepOffMs = offMs;
+  beepState = false;
+  beepStepMs = 0;
+}
+
+void buzzerOut(bool on) {
+  if (cfg.passiveBuzzer) {
+    if (on) tone(BUZZER_PIN, 2400);
+    else noTone(BUZZER_PIN);
+  }
+  else {
+    digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
+  }
+}
 void say(const char* m) {
   strncpy(lastMsg, m, sizeof(lastMsg) - 1);
   lastMsg[sizeof(lastMsg) - 1] = 0;
@@ -142,9 +167,11 @@ void valveWritePin(bool open) {
 }
 
 void valveSet(bool open, const char* evCode = nullptr, const char* evText = nullptr) {
+  bool changed = (valveOpen != open);
   valveOpen = open;
   valveWritePin(open);
   if (evCode && evText) addEvent(evCode, evText);
+  if (changed && evCode) triggerBeep(1, 120, 0);
 }
 
 bool leakActive() {
@@ -188,6 +215,7 @@ void loadCfg() {
   cfg.valveNC = prefs.getBool("vnc", cfg.valveNC);
   cfg.solActiveLow = prefs.getBool("sal", cfg.solActiveLow);
   cfg.schedLeak = prefs.getBool("slk", cfg.schedLeak);
+  cfg.passiveBuzzer = prefs.getBool("pbz", cfg.passiveBuzzer);
   dayOutletL = prefs.getFloat("dol", 0);
   dayPulses = prefs.getUInt("dpls", 0);
   overflowStops = prefs.getInt("ovf", 0);
@@ -216,6 +244,7 @@ void saveCfg() {
   prefs.putBool("vnc", cfg.valveNC);
   prefs.putBool("sal", cfg.solActiveLow);
   prefs.putBool("slk", cfg.schedLeak);
+  prefs.putBool("pbz", cfg.passiveBuzzer);
 }
 
 void persistDay(bool force = false) {
@@ -377,6 +406,7 @@ void accountingTask() {
   if (dayInit && !abnormalRecorded && consumption() > baseline()) {
     abnormalRecorded = true;
     addEvent("ABNORMAL_CROSSED", "Abnormal outlet withdrawal crossed the expected baseline.");
+    triggerBeep(1, 600, 0);
   }
   if (dayInit && millis() - lastPersistMs >= 300000UL) persistDay(false);
 }
@@ -446,6 +476,7 @@ void nightTask() {
         strcpy(nightMsg, "No suspected leakage detected");
       }
       addEvent("NIGHT_RESULT", nightMsg);
+      triggerBeep(3, 500, 150);
       say("Leak investigation complete");
     }
   }
@@ -464,6 +495,7 @@ void controlTask() {
       overflowStops++;
       pumpSet(false);
       addEvent("STOP_FULL", "Pump stopped at the high-level limit.");
+      triggerBeep(2, 120, 100);
       persistDay(false);
       say("Pump stopped: tank full");
     }
@@ -517,23 +549,90 @@ const char* alertText() {
   return "System normal";
 }
 
+void ledTask() {
+  bool blockingFault = (fault != F_NONE || sensorFault);
+  bool warning = (leakActive() || manualValveClosed || !valveOpen || leakSuspected || excess() > 0);
+  bool greenOn = false, amberOn = false, redOn = false;
+  if (blockingFault) {
+    redOn = true;
+  }
+  else if (warning) {
+    amberOn = true;
+  }
+  else if (pumpOn) {
+    greenOn = ((millis() / 500UL) % 2) == 0;
+  }
+  else {
+    greenOn = true;
+  }
+  digitalWrite(RED_LED_PIN, redOn ? HIGH : LOW);
+  digitalWrite(AMBER_LED_PIN, amberOn ? HIGH : LOW);
+  digitalWrite(GREEN_LED_PIN, greenOn ? HIGH : LOW);
+}
+
+void buzzerTask() {
+  if (alarmMuted) {
+    beepRem = 0;
+    beepState = false;
+    buzzerOut(false);
+    return;
+  }
+  unsigned long now = millis();
+  if (beepRem > 0) {
+    if (beepStepMs == 0) {
+      beepState = true;
+      beepStepMs = now;
+      buzzerOut(true);
+    }
+    else if (beepState && now - beepStepMs >= beepOnMs) {
+      beepState = false;
+      beepStepMs = now;
+      buzzerOut(false);
+      beepRem--;
+    }
+    else if (!beepState && beepRem > 0 && now - beepStepMs >= beepOffMs) {
+      beepState = true;
+      beepStepMs = now;
+      buzzerOut(true);
+    }
+    return;
+  }
+  bool blockingFault = (fault != F_NONE || sensorFault);
+  buzzerOut(blockingFault && (now % 2000UL < 200UL));
+}
+
 void localTask() {
-  static unsigned long last = 0;
-  if (millis() - last < 1000) return;
-  last = millis();
+  static unsigned long last = 0, lastPage = 0;
+  static uint8_t page = 0;
+  unsigned long now = millis();
+  if (now - lastPage >= 3000UL) {
+    lastPage = now;
+    page = (page + 1) % 3;
+  }
+  if (now - last < 500UL) return;
+  last = now;
   char a[20], b[20];
-  if (levelPct < 0) snprintf(a, 20, "Lvl --%%  P:%s", pumpOn ? "ON" : "OFF");
-  else snprintf(a, 20, "Lvl %3.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
-  if (fault == F_FILL_FAIL) snprintf(b, 20, "FILL FAIL FAULT");
-  else if (fault == F_TIMEOUT) snprintf(b, 20, "RUN TIMEOUT");
-  else if (sensorFault) snprintf(b, 20, "SENSOR FAULT");
-  else snprintf(b, 20, "Use %.0fL %s", consumption(), autoMode ? "AUTO" : "MAN");
+  if (page == 0) {
+    if (levelPct < 0) snprintf(a, 20, "Lvl --%%  P:%s", pumpOn ? "ON" : "OFF");
+    else snprintf(a, 20, "Lvl %3.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
+    if (fault == F_FILL_FAIL) snprintf(b, 20, "FILL FAIL FAULT");
+    else if (fault == F_TIMEOUT) snprintf(b, 20, "RUN TIMEOUT");
+    else if (sensorFault) snprintf(b, 20, "SENSOR FAULT");
+    else snprintf(b, 20, "Mode:%s%s", autoMode ? "AUTO" : "MAN", autoOverride ? "*" : "");
+  }
+  else if (page == 1) {
+    snprintf(a, 20, "Out:%5.0fL", dayOutletL);
+    snprintf(b, 20, "Flow:%5.1f L/m", flowLpm);
+  }
+  else {
+    const char* stStr = (fault != F_NONE || sensorFault) ? "FAULT" : leakActive() ? "LEAKCHK" : leakSuspected ? "SUSPECT" : (excess() > 0 ? "HIGHUSE" : "OK");
+    snprintf(a, 20, "%-7s V:%s", stStr, valveOpen ? "OPEN" : "CLSD");
+    snprintf(b, 20, "AP 192.168.4.1");
+  }
   lcd.setCursor(0, 0);
   lcd.printf("%-16s", a);
   lcd.setCursor(0, 1);
   lcd.printf("%-16s", b);
-  bool alarm = fault != F_NONE || sensorFault;
-  digitalWrite(BUZZER_PIN, alarm && (millis() % 1500 < 150) ? HIGH : LOW);
 }
 
 // ---------- Web ----------
@@ -551,11 +650,12 @@ void handleState() {
   float cons = consumption(), ex = excess();
   int nl = leakActive() ? (int)((LEAK_PHASE_MS - min(LEAK_PHASE_MS, millis() - leakStartMs)) / 1000UL) : -1;
   unsigned long restRem = (!pumpOn && millis() - pumpOffSince < MIN_REST_MS) ? ((MIN_REST_MS - (millis() - pumpOffSince) + 999) / 1000) : 0;
+  const char* ledColor = (fault != F_NONE || sensorFault) ? "red" : (leakActive() || manualValveClosed || !valveOpen || leakSuspected || excess() > 0) ? "amber" : (pumpOn ? "green_blink" : "green");
   snprintf(b, sizeof(b),
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
 "\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, flowLpm, cons, dayOutletL, baseline(), ex,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
@@ -602,10 +702,16 @@ void handleCmd() {
   else if (a == "clear") {
     if (fault != F_NONE) {
       fault = F_NONE;
+      alarmMuted = false;
       addEvent("FAULT_CLEARED", "Pump fault cleared.");
       say("Fault cleared");
     }
     else say("No fault to clear");
+  }
+  else if (a == "mute") {
+    alarmMuted = !alarmMuted;
+    addEvent(alarmMuted ? "ALARM_MUTED" : "ALARM_UNMUTED", alarmMuted ? "Buzzer alarm muted by user." : "Buzzer alarm unmuted by user.");
+    say(alarmMuted ? "Alarm muted" : "Alarm unmuted");
   }
   else if (a == "resetday") {
     resetDayTotals();
@@ -674,6 +780,7 @@ void handleSet() {
   if (server.hasArg("vtype")) n.valveNC = server.arg("vtype").toInt() != 0;
   if (server.hasArg("spol")) n.solActiveLow = server.arg("spol").toInt() != 0;
   if (server.hasArg("schedLeak")) n.schedLeak = server.arg("schedLeak").toInt() != 0;
+  if (server.hasArg("pbz")) n.passiveBuzzer = server.arg("pbz").toInt() != 0;
   if (n.cap <= 0 || n.ppl <= 0 || n.res < 1 || n.lpcd <= 0 || n.tariff < 0 || n.fillGrace < 10 || n.fullCm < MIN_VALID_CM || n.emptyCm < n.fullCm + 5) {
     corsHeaders();
     server.send(200, "text/plain", "Rejected: check values (FULL distance must be >= 21 cm and less than EMPTY)");
@@ -752,6 +859,12 @@ void setup() {
   digitalWrite(SOLENOID_RELAY_PIN, SOLENOID_ACTIVE_LOW ? HIGH : LOW);
   pinMode(SOLENOID_RELAY_PIN, OUTPUT);
   digitalWrite(SOLENOID_RELAY_PIN, SOLENOID_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(AMBER_LED_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(AMBER_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
   pinMode(TRIG_PIN, OUTPUT);
@@ -788,6 +901,7 @@ void setup() {
   );
   server.begin();
   pumpOffSince = millis() - MIN_REST_MS;
+  triggerBeep(1, 120, 0);
   lcd.setCursor(0, 1);
   lcd.print("192.168.4.1");
 }
@@ -801,5 +915,7 @@ void loop() {
   controlTask();
   accountingTask();
   historyTask();
+  ledTask();
+  buzzerTask();
   localTask();
 }
