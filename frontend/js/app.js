@@ -2,7 +2,8 @@
   'use strict';
 
   const JS = (window.JS = window.JS || {});
-  JS.mode = window.JS_MODE === 'DEVICE' ? 'DEVICE' : 'HOSTED';
+  const embeddedDevicePage = window.JS_MODE === 'DEVICE';
+  JS.mode = embeddedDevicePage ? 'UNVERIFIED_DEVICE' : 'HOSTED';
   JS.pages = JS.pages || {};
 
   const store = (JS.store = {
@@ -15,11 +16,34 @@
     lastOk: 0,
     fails: 0,
     cmdBusy: false,
+    hostedMode: (function () {
+      try { return localStorage.getItem('js_hosted_mode') === 'live' ? 'live' : 'demo'; } catch (_) { return 'demo'; }
+    })(),
     route: 'overview'
   });
 
   JS.isDemo = function () {
-    return JS.mode === 'HOSTED' && !!JS.demo;
+    return JS.mode === 'HOSTED' && store.hostedMode === 'demo' && !!JS.demo;
+  };
+
+  JS.isHostedWizard = function () {
+    return JS.mode === 'HOSTED' && store.hostedMode === 'live';
+  };
+
+  JS.selectHostedMode = function (mode) {
+    if (JS.mode !== 'HOSTED') return;
+    store.hostedMode = mode === 'live' ? 'live' : 'demo';
+    try { localStorage.setItem('js_hosted_mode', store.hostedMode); } catch (_) {}
+    clearTimeout(pollTimer);
+    store.state = null;
+    store.events = null;
+    store.history = null;
+    store.fails = 0;
+    store.conn = store.hostedMode === 'live' ? 'crit' : 'connecting';
+    route();
+    updateHostedBanner();
+    updateConnUI();
+    if (JS.isDemo()) JS.pollNow(true);
   };
 
   const h = (JS.h = {
@@ -117,6 +141,30 @@
     return '';
   }
 
+  async function detectDevicePage() {
+    const ctrl = new AbortController();
+    const tid = setTimeout(function () { ctrl.abort(); }, 900);
+    try {
+      const res = await fetch('/api/state', { signal: ctrl.signal, cache: 'no-store', credentials: 'same-origin' });
+      if (!res.ok) return false;
+      const s = await res.json();
+      const valid = s && typeof s.lvl === 'number' && (s.lvl >= 0 || s.lvl === -1) &&
+        typeof s.pump === 'number' && typeof s.flow === 'number' && typeof s.staOk === 'number' &&
+        typeof s.staIp === 'string' && typeof s.wpassSet === 'number' && typeof s.dpls === 'number' &&
+        typeof s.dist === 'number' && typeof s.cap === 'number';
+      if (!valid) return false;
+      JS.mode = 'DEVICE';
+      store.state = s;
+      store.lastOk = Date.now();
+      store.conn = 'ok';
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      clearTimeout(tid);
+    }
+  }
+
   async function req(path, asJson) {
     if (JS.isDemo()) return JS.demo.handle(path, asJson);
     const ctrl = new AbortController();
@@ -155,10 +203,12 @@
   let lastAux = 0;
 
   function updateConnUI() {
-    const label = store.conn === 'ok' ? 'Connected' : store.conn === 'warn' ? 'Reconnecting' : store.conn === 'crit' ? 'Offline' : 'Connecting';
+    const wizard = JS.isHostedWizard();
+    const demo = JS.isDemo();
+    const label = wizard ? 'No device on this page' : demo ? 'Demo only' : store.conn === 'ok' ? 'Connected' : store.conn === 'warn' ? 'Reconnecting' : store.conn === 'crit' ? 'Offline' : 'Connecting';
     const timeStr = store.lastOk ? new Date(store.lastOk).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
     document.querySelectorAll('[data-conn-chip]').forEach(function (chip) {
-      chip.className = 'conn-chip ' + (store.conn === 'connecting' ? '' : store.conn);
+      chip.className = 'conn-chip ' + (wizard || demo ? 'warn' : store.conn === 'connecting' ? '' : store.conn);
       const t = chip.querySelector('[data-conn-text]');
       const tm = chip.querySelector('[data-conn-time]');
       const st = chip.querySelector('[data-stale]');
@@ -168,6 +218,24 @@
     });
     const app = document.getElementById('app');
     if (app) app.classList.toggle('is-stale', store.conn === 'crit' && !!store.state);
+  }
+
+  function updateHostedBanner() {
+    const banner = document.getElementById('hosted-banner');
+    if (!banner || JS.mode !== 'HOSTED') return;
+    banner.hidden = false;
+    const label = banner.querySelector('#hosted-mode-label');
+    const copy = banner.querySelector('#hosted-mode-copy');
+    const button = banner.querySelector('#connect-esp32');
+    if (JS.isHostedWizard()) {
+      if (label) label.textContent = 'LIVE HARDWARE SETUP';
+      if (copy) copy.textContent = 'This hosted page is not connected to ESP32. Follow the local setup steps below; actual readings and controls run on the device dashboard.';
+      if (button) button.textContent = 'Connection Wizard';
+    } else {
+      if (label) label.textContent = 'DEMO MODE';
+      if (copy) copy.textContent = 'Hosted simulation only. This page is not connected to ESP32 hardware.';
+      if (button) button.textContent = 'Connect ESP32';
+    }
   }
 
   async function fetchAux(force) {
@@ -183,6 +251,7 @@
   }
 
   async function pollOnce(forceAux) {
+    if (JS.isHostedWizard()) { updateConnUI(); return; }
     if (stateInFlight || document.hidden) return;
     stateInFlight = true;
     try {
@@ -219,6 +288,7 @@
   };
 
   JS.cmd = async function (action) {
+    if (JS.isHostedWizard() || JS.mode !== 'DEVICE' && !JS.isDemo()) return;
     if (store.cmdBusy || store.conn === 'crit') return;
     store.cmdBusy = true;
     const page = JS.pages[store.route];
@@ -254,6 +324,16 @@
 
   JS.pages.overview = {
     render: function (root) {
+      if (JS.isHostedWizard()) {
+        root.innerHTML = '<div class="page"><div class="page-head"><h1>Live Hardware Setup</h1><span class="mode-badge live">LIVE SETUP</span></div>' +
+          '<section class="card"><h2>No device is connected to this hosted page</h2><p class="muted">Render cannot read ESP32 sensors or send hardware commands. Open Settings to choose a local connection method. The live dashboard and readings are served by the ESP32.</p><div class="ctrl-row"><a class="btn btn-primary" href="#settings">Open ESP32 Connection Wizard</a><button type="button" class="btn" id="back-to-demo">Return to Demo Mode</button></div></section></div>';
+        root.querySelector('#back-to-demo').onclick = function () { JS.selectHostedMode('demo'); };
+        return;
+      }
+      if (JS.mode === 'UNVERIFIED_DEVICE') {
+        root.innerHTML = '<div class="page"><div class="page-head"><h1>Live Hardware</h1><span class="mode-badge">NOT CONNECTED</span></div><section class="card"><h2>ESP32 state was not verified</h2><p class="muted">No simulated readings are shown. Check that this page is served by the JalSaathi ESP32 and that same-origin /api/state is responding, then reload.</p></section></div>';
+        return;
+      }
       let demoHtml = '';
       if (JS.isDemo()) {
         demoHtml = '<section class="card chips-bar">' +
@@ -265,9 +345,9 @@
         '</section>';
       }
 
-      const modeBadge = JS.isDemo() ? 'Demo Mode' : 'Live Device Mode';
+      const modeBadge = JS.isDemo() ? 'DEMO MODE' : 'LIVE HARDWARE';
       root.innerHTML = '<div class="page">' +
-        '<div class="page-head"><h1>Overview</h1><span class="muted" data-bind="win-lbl">' + modeBadge + '</span></div>' +
+        '<div class="page-head"><h1>Overview</h1><span class="mode-badge ' + (JS.isDemo() ? 'demo' : 'live') + '" data-bind="win-lbl">' + modeBadge + '</span></div>' +
         demoHtml +
         '<section class="card hero-grid">' +
           '<div class="tank-box">' + tankSVG() + '</div>' +
@@ -378,10 +458,10 @@
       if (b('flow')) b('flow').textContent = h.num(s.flow, 1) + ' L/min';
       if (b('mode')) b('mode').textContent = s.auto ? (s.ovr ? 'Auto (Override)' : 'Auto') : 'Manual';
       if (b('valve')) b('valve').textContent = s.valve === 0 ? 'CLOSED' : 'OPEN';
-      if (b('net')) b('net').textContent = (s.staOk ? (s.staIp || 'Router OK') : 'AP 192.168.4.1') + (s.ntp ? ' (IST)' : ' (Uptime)');
+      if (b('net')) b('net').textContent = JS.isDemo() ? 'Demo simulation' : (s.staOk ? (s.staIp || 'Router OK') : 'AP 192.168.4.1') + (s.ntp ? ' (IST)' : ' (Uptime)');
       if (b('led')) b('led').textContent = s.led === 'red' ? 'Red (Fault)' : s.led === 'amber' ? 'Amber (Warning)' : s.led === 'green_blink' ? 'Green Blink' : 'Green';
       if (b('win-lbl')) {
-        const prefix = JS.isDemo() ? 'Demo Mode' : 'Live Device Mode';
+        const prefix = JS.isDemo() ? 'DEMO MODE' : 'LIVE HARDWARE';
         b('win-lbl').textContent = prefix + ' · ' + (s.ntp && s.time ? 'IST ' + s.time : 'Uptime fallback (no NTP)');
       }
 
@@ -512,13 +592,10 @@
   document.addEventListener('DOMContentLoaded', function () {
     initTheme();
     const hb = document.getElementById('hosted-banner');
-    if (hb && JS.mode === 'HOSTED') {
-      try { if (localStorage.getItem('js_hb_off') !== '1') hb.hidden = false; } catch (_) { hb.hidden = false; }
-      document.getElementById('dismiss-hosted').onclick = function () {
-        hb.hidden = true;
-        try { localStorage.setItem('js_hb_off', '1'); } catch (_) {}
-      };
-    }
+    document.getElementById('connect-esp32').onclick = function () {
+      JS.selectHostedMode('live');
+      location.hash = '#settings';
+    };
     document.querySelectorAll('[data-open-about]').forEach(function (b) {
       b.onclick = function () { document.getElementById('about-dialog').showModal(); };
     });
@@ -533,7 +610,14 @@
       else JS.pollNow(false);
     });
     window.addEventListener('hashchange', route);
-    route();
-    JS.pollNow(true);
+    detectDevicePage().then(function (isDevice) {
+      if (!isDevice && embeddedDevicePage) JS.mode = 'UNVERIFIED_DEVICE';
+      if (hb) hb.hidden = JS.mode !== 'HOSTED';
+      updateHostedBanner();
+      route();
+      updateConnUI();
+      if (isDevice) JS.pollNow(true);
+      else if (JS.isDemo()) JS.pollNow(true);
+    });
   });
 })();

@@ -4,9 +4,13 @@ The ESP32 serves the live dashboard and owns sensor readings, pump and valve saf
 
 ## Connect
 
+The hosted page opens in **Demo Mode**. In Settings, use **Connection Mode** to choose Demo Mode or Live Hardware Mode. Selecting Live Hardware opens the ESP32 connection wizard; it does not claim or attempt a cloud connection. Render cannot read the ESP32's HTTP API from its HTTPS origin. Use the local ESP32-served dashboard for real readings and controls.
+
 **Direct JalSaathi hotspot:** power the ESP32, join Wi-Fi `JalSaathi` (password `12345678`), then open `http://192.168.4.1`. This works without internet or a router.
 
 **Mobile hotspot / router:** first open the dashboard over the JalSaathi hotspot. In Settings, enter the 2.4 GHz hotspot SSID and password and choose **Save Wi-Fi**. Connect the laptop to the same hotspot. The ESP32 keeps its JalSaathi access point active and prints its actual station IP to Serial Monitor. Open that IP with `http://`.
+
+On Render, **Connect ESP32** opens the two-method wizard. The direct method opens `http://192.168.4.1`; the mobile-hotspot method accepts only private IPv4 addresses and opens `http://<actual-ESP32-station-IP>` after user confirmation. Example addresses are placeholders; use the address printed by the ESP32.
 
 **Serial Monitor:** set baud rate to **115200**. The monitor reports AP startup and IP, station connection attempts/results and IP, ultrasonic distance/validity, and pump/valve/fault events. Passwords are never printed. IP addresses are not shown on the LCD.
 

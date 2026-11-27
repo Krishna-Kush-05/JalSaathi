@@ -78,9 +78,9 @@
     <div class="page-wrap">
       <div id="hosted-banner" class="banner info" hidden>
         <div>
-          <strong>Hosted Demo Mode.</strong> An HTTPS page cannot call an <code>http://</code> device due to browser mixed-content rules. Use Demo here, and open the device-served page at <code>http://192.168.4.1</code> for live hardware.
+          <strong id="hosted-mode-label">DEMO MODE</strong> <span id="hosted-mode-copy">Hosted simulation only. This page is not connected to ESP32 hardware. Choose Demo or open the live ESP32 dashboard.</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="dismiss-hosted">Dismiss</button>
+        <button type="button" class="btn btn-primary btn-sm" id="connect-esp32">Connect ESP32</button>
       </div>
       <div id="app"></div>
     </div>

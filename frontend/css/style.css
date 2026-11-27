@@ -189,6 +189,37 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .banner.warn { background: var(--warn-bg); color: var(--text); border-color: transparent; }
 .banner.crit { background: var(--crit-bg); color: var(--text); border-color: transparent; }
 
+.mode-badge {
+  display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+  font-size: 11px; font-weight: 700; letter-spacing: .04em;
+}
+.mode-badge.demo { background: var(--warn-bg); border-color: transparent; color: var(--text); }
+.mode-badge.live { background: var(--ok-bg); border-color: transparent; color: var(--text); }
+.connection-selector { display: flex; flex-direction: column; gap: 16px; }
+.connection-selector .card-head { margin-bottom: 0; }
+.connection-choices { display: grid; grid-template-columns: 1fr; gap: 12px; }
+@media (min-width: 700px) { .connection-choices, .connection-methods { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.connection-choice {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-align: left;
+  padding: 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg); cursor: pointer;
+}
+.connection-choice strong { font-size: 15px; }
+.connection-choice span { color: var(--muted); font-size: 13px; }
+.connection-choice:hover, .connection-choice.selected { border-color: var(--primary); background: var(--primary-light); }
+.mode-explanation { padding: 10px 12px; border-radius: 10px; background: var(--bg); }
+.theme-setting { display: flex; align-items: center; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.connection-methods { display: grid; grid-template-columns: 1fr; gap: 16px; }
+.connection-method { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+.connection-method .card-head { width: 100%; margin-bottom: 0; }
+.method-number { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--primary-light); color: var(--primary); font-weight: 700; }
+.steps { display: flex; flex-direction: column; gap: 8px; padding-left: 22px; margin: 0; }
+.device-url { padding: 8px 12px; border-radius: 8px; background: var(--bg); font-weight: 700; font-variant-numeric: tabular-nums; }
+.device-url a, .connection-method li a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.connection-method .field { width: 100%; }
+.connection-method .btn { margin-top: auto; }
+.connection-method .field-err { min-height: 18px; }
+
 .chips-bar { display: flex; flex-direction: column; gap: 8px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip {

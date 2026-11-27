@@ -308,13 +308,61 @@
   let calStartPls = null;
   let setLoaded = false;
 
+  function connectionWizardHtml() {
+    return '<div class="connection-methods">' +
+      '<section class="card connection-method"><div class="card-head"><h2>Connect using JalSaathi Wi-Fi</h2><span class="method-number">1</span></div>' +
+        '<ol class="steps"><li>Power ON the ESP32.</li><li>Open Wi-Fi settings on your laptop or phone.</li><li>Connect to Wi-Fi named <strong>JalSaathi</strong>.</li><li>Password: <strong>12345678</strong>.</li><li>Return to this browser.</li><li>Open the live hardware dashboard below.</li></ol>' +
+        '<p class="muted">Your laptop must be connected to the JalSaathi Wi-Fi network before opening this address.</p>' +
+        '<p class="device-url"><a href="http://192.168.4.1">http://192.168.4.1</a></p>' +
+        '<a class="btn btn-primary" href="http://192.168.4.1">OPEN LIVE ESP32 DASHBOARD</a>' +
+      '</section>' +
+      '<section class="card connection-method"><div class="card-head"><h2>Connect using Mobile Hotspot</h2><span class="method-number">2</span></div>' +
+        '<ol class="steps"><li>Turn ON your mobile hotspot using a 2.4 GHz network.</li><li>Initially connect your laptop to JalSaathi Wi-Fi.</li><li>Open the JalSaathi dashboard at <a href="http://192.168.4.1">http://192.168.4.1</a>.</li><li>Open Settings → Router Wi-Fi Setup.</li><li>Enter the mobile hotspot SSID and password.</li><li>Click <strong>Save Wi-Fi</strong>.</li><li>Wait for the ESP32 to connect.</li><li>Check Arduino Serial Monitor at <strong>115200 baud</strong>.</li><li>Copy the actual ESP32 station IP printed there.</li><li>Connect your laptop back to the same mobile hotspot.</li><li>Enter the copied IP below and click Open Live Dashboard.</li></ol>' +
+        '<div class="field"><label for="station-ip">ESP32 Station IP Address</label><input id="station-ip" class="input" inputmode="decimal" autocomplete="off" placeholder="192.168.43.123" aria-describedby="station-ip-help station-ip-error"><div class="muted" id="station-ip-help">Example only. The actual ESP32 IP is printed in Arduino Serial Monitor, not the Render website address.</div><div class="field-err" id="station-ip-error" role="status" aria-live="polite"></div></div>' +
+        '<p class="muted">Your laptop and ESP32 must be connected to the same mobile hotspot or router.</p>' +
+        '<button type="button" class="btn btn-primary" id="open-station-dashboard">OPEN LIVE ESP32 DASHBOARD</button>' +
+      '</section>' +
+    '</div>';
+  }
+
+  JS.isPrivateIPv4 = function (value) {
+    const parts = String(value || '').trim().split('.');
+    if (parts.length !== 4 || !parts.every(function (part) { return /^\d{1,3}$/.test(part); })) return false;
+    const octets = parts.map(Number);
+    if (!octets.every(function (n) { return n >= 0 && n <= 255; })) return false;
+    if (octets[3] === 0 || octets[3] === 255) return false;
+    return octets[0] === 10 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168);
+  };
+
+  function bindConnectionWizard(root) {
+    const input = root.querySelector('#station-ip');
+    const error = root.querySelector('#station-ip-error');
+    const open = root.querySelector('#open-station-dashboard');
+    if (!input || !error || !open) return;
+    open.onclick = function () {
+      if (!input.value.trim()) error.textContent = 'Enter the ESP32 station IP shown in Serial Monitor.';
+      else if (!JS.isPrivateIPv4(input.value)) error.textContent = 'Enter a valid private IPv4 address (10.x.x.x, 172.16–31.x.x, or 192.168.x.x).';
+      else {
+        error.textContent = '';
+        window.location.assign('http://' + input.value.trim().split('.').map(Number).join('.'));
+      }
+    };
+    input.addEventListener('input', function () { error.textContent = ''; });
+  }
+
   JS.pages.settings = {
     render: function (root) {
       const s = store.state || {};
-      const hostedHtml = JS.mode === 'HOSTED' ? '<section class="card form-grid">' +
-        '<div class="field"><strong>Demo Mode</strong><div class="muted">This hosted page simulates readings and is not connected to hardware.</div></div>' +
-        '<div class="field"><label>Theme</label><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></div>' +
-      '</section>' : '';
+      const hostedHtml = JS.mode === 'HOSTED' ? '<section class="card connection-selector"><div class="card-head"><h2>Connection Mode</h2><span class="mode-badge ' + (JS.isDemo() ? 'demo' : 'live') + '">' + (JS.isDemo() ? 'DEMO MODE' : 'LIVE SETUP') + '</span></div>' +
+        '<div class="connection-choices">' +
+          '<button type="button" class="connection-choice' + (JS.isDemo() ? ' selected' : '') + '" id="mode-demo" aria-pressed="' + JS.isDemo() + '"><strong>Demo Mode</strong><span>Try JalSaathi using simulated readings without connecting any hardware.</span></button>' +
+          '<button type="button" class="connection-choice' + (JS.isHostedWizard() ? ' selected' : '') + '" id="mode-live" aria-pressed="' + JS.isHostedWizard() + '"><strong>Live Hardware Mode</strong><span>Connect to your ESP32 and operate the actual JalSaathi hardware.</span></button>' +
+        '</div>' +
+        (JS.isDemo() ? '<p class="muted mode-explanation">The simulator is active. It is not connected to a device.</p>' : '') +
+        '<div class="theme-setting"><label>Theme</label><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></div>' +
+      '</section>' + (JS.isHostedWizard() ? connectionWizardHtml() : '') : '';
 
       const wifiHtml = JS.mode === 'DEVICE' ? '<section class="card"><div class="card-head"><h2>Connection methods</h2></div>' +
         '<p><strong>1. JalSaathi Hotspot</strong> — connect to JalSaathi and open http://192.168.4.1.</p>' +
@@ -328,12 +376,8 @@
         '<div class="muted" data-bind="wifi-st">' + (s.staOk ? ('Connected: ' + h.esc(s.staIp)) : 'Not connected to router; JalSaathi hotspot remains active.') + '</div>' +
       '</form>' : '';
 
-      setLoaded = !!store.state;
-      root.innerHTML = '<div class="page">' +
-        '<div class="page-head"><h1>Settings</h1><span class="muted">Tank geometry, baseline &amp; calibration</span></div>' +
-        hostedHtml +
-        wifiHtml +
-        '<form id="set-form" class="card" novalidate>' +
+      const unavailableHtml = JS.mode === 'UNVERIFIED_DEVICE' ? '<section class="card banner warn"><div><strong>ESP32 dashboard unavailable.</strong><div class="muted">This page did not receive a valid same-origin /api/state response. No simulated readings are shown. Reconnect to the JalSaathi network or the same router as the ESP32, then reload this page.</div></div></section>' : '';
+      const deviceControlsHtml = JS.mode === 'DEVICE' ? '<form id="set-form" class="card" novalidate>' +
           '<div class="card-head"><h2>Controller Parameters</h2><button type="submit" class="btn btn-primary" id="s-save">Save to Controller</button></div>' +
           '<div class="form-grid">' +
             '<div class="field"><label for="s-cap">Tank capacity (L)</label><input id="s-cap" class="input" type="number" min="1" step="1" value="' + h.esc(s.cap || 500) + '"><div class="field-err" data-err="cap"></div></div>' +
@@ -351,18 +395,24 @@
           '</div>' +
         '</form>' +
         '<section class="two-col">' +
-          '<div class="card wizard-box"><h2>Tank Distance Wizard</h2>' +
-            '<div class="muted">Live distance: <strong class="num" data-bind="live-dist">—</strong> | Preview: <strong class="num" data-bind="live-prev">—</strong></div>' +
-            '<div class="ctrl-row"><button type="button" class="btn" id="wiz-emp">Capture EMPTY</button><button type="button" class="btn" id="wiz-ful">Capture FULL</button></div>' +
-          '</div>' +
-          '<div class="card wizard-box"><h2>Flow Calibration (5 L test)</h2>' +
-            '<div class="muted">Live pulses: <strong class="num" data-bind="live-pls">—</strong> <span data-bind="cal-res"></span></div>' +
-            '<div class="ctrl-row"><button type="button" class="btn" id="cal-start">Start</button><button type="button" class="btn" id="cal-stop" disabled>Stop (poured 5 L)</button><button type="button" class="btn btn-primary" id="cal-use" hidden>Use this value</button></div>' +
-          '</div>' +
-        '</section>' +
+          '<div class="card wizard-box"><h2>Tank Distance Wizard</h2><div class="muted">Live distance: <strong class="num" data-bind="live-dist">—</strong> | Preview: <strong class="num" data-bind="live-prev">—</strong></div><div class="ctrl-row"><button type="button" class="btn" id="wiz-emp">Capture EMPTY</button><button type="button" class="btn" id="wiz-ful">Capture FULL</button></div></div>' +
+          '<div class="card wizard-box"><h2>Flow Calibration (5 L test)</h2><div class="muted">Live pulses: <strong class="num" data-bind="live-pls">—</strong> <span data-bind="cal-res"></span></div><div class="ctrl-row"><button type="button" class="btn" id="cal-start">Start</button><button type="button" class="btn" id="cal-stop" disabled>Stop (poured 5 L)</button><button type="button" class="btn btn-primary" id="cal-use" hidden>Use this value</button></div></div>' +
+        '</section>' : '';
+
+      setLoaded = !!store.state;
+      root.innerHTML = '<div class="page">' +
+        '<div class="page-head"><h1>Settings</h1><span class="muted">Tank geometry, baseline &amp; calibration</span></div>' +
+        hostedHtml +
+        unavailableHtml +
+        wifiHtml +
+        deviceControlsHtml +
       '</div>';
 
-      if (JS.mode === 'HOSTED') root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
+      if (JS.mode === 'HOSTED') {
+        root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
+        root.querySelector('#mode-demo').onclick = function () { JS.selectHostedMode('demo'); location.hash = '#overview'; };
+        root.querySelector('#mode-live').onclick = function () { JS.selectHostedMode('live'); };
+      }
 
       const wifiForm = root.querySelector('#wifi-form');
       if (wifiForm) {
@@ -385,6 +435,11 @@
             await JS.pollNow(true);
           } catch (err) { h.toast(err.message || 'Clear failed'); }
         };
+      }
+
+      if (JS.mode !== 'DEVICE') {
+        if (JS.isHostedWizard()) bindConnectionWizard(root);
+        return;
       }
 
       root.querySelector('#wiz-emp').onclick = function () {
@@ -448,7 +503,7 @@
     update: function () {
       const root = document.getElementById('app');
       const s = store.state;
-      if (!root || !s) return;
+      if (!root || !s || JS.mode !== 'DEVICE') return;
       const distEl = root.querySelector('[data-bind="live-dist"]');
       const prevEl = root.querySelector('[data-bind="live-prev"]');
       const plsEl = root.querySelector('[data-bind="live-pls"]');

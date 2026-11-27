@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `FINAL-P4-INTEGRATED` (on branch `upgrade/jalsaathi-controlled`; software checks passed, hardware acceptance remains pending)
+**Last Successful Checkpoint:** `FINAL-UI-CONNECTION-WIZARD` (on branch `upgrade/jalsaathi-controlled`; software checks passed, hardware acceptance remains pending)
 
 ---
 
@@ -151,3 +151,17 @@
 | **Hardware limitations** | No ESP32, sensors, router or LCD are attached to this software workspace. Both network modes, relay operation, sensor readings and LCD behavior require physical acceptance testing. |
 | **Git checkpoint** | Tag `FINAL-P4-INTEGRATED` |
 | **Rollback** | `git revert --no-edit <final-commit-hash>` |
+
+---
+
+## Hosted Connection Mode Selector and ESP32 Wizard
+
+| Field | Details |
+|---|---|
+| **Status** | PASS (software checks); browser and physical-device checks pending |
+| **Changes** | Added hosted Demo / Live Hardware selection, persistent mode choice, prominent Demo/Connect ESP32 entry point, direct hotspot link and same-network station-IP wizard. Private IPv4 validation only permits RFC1918 addresses, and navigation is top-level/user initiated. Render Live Hardware mode does not poll the simulator or claim connection. Added a short same-origin `/api/state` device probe; a matching device response activates live mode, while an unverified embedded page shows no simulated data. Device settings and operational dashboard remain available only after device detection. |
+| **Files changed** | `frontend/index.html`, `frontend/css/style.css`, `frontend/js/app.js`, `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `README.md`, `UPGRADE_CHANGELOG.md` |
+| **Verification** | Node syntax checks passed for all frontend JavaScript. Twelve private-IP validation cases passed. Embedded gzip HTML was regenerated and checked for DEVICE mode, wizard content, same-origin state API, top-level navigation, and exclusion of the simulator. Repository search found no broker references. `git diff --check` passed. Browser visual check could not be completed because browser window discovery changed during preview setup. |
+| **Limitations** | Physical AP/STA connection, live state detection, real controls and sensor display require ESP32 hardware. |
+| **Git checkpoint** | Tag `FINAL-UI-CONNECTION-WIZARD` |
+| **Rollback** | `git revert --no-edit <checkpoint-commit-hash>` |
