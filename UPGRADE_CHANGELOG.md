@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `FINAL-UI-CONNECTION-WIZARD` (on branch `upgrade/jalsaathi-controlled`; software checks passed, hardware acceptance remains pending)
+**Last Successful Checkpoint:** `FINAL-P5-SETTINGS-RESTORED` (on branch `upgrade/jalsaathi-controlled`; software checks passed, hardware acceptance remains pending)
 
 ---
 
@@ -164,4 +164,18 @@
 | **Verification** | Node syntax checks passed for all frontend JavaScript. Twelve private-IP validation cases passed. Embedded gzip HTML was regenerated and checked for DEVICE mode, wizard content, same-origin state API, top-level navigation, and exclusion of the simulator. Repository search found no broker references. `git diff --check` passed. Browser visual check could not be completed because browser window discovery changed during preview setup. |
 | **Limitations** | Physical AP/STA connection, live state detection, real controls and sensor display require ESP32 hardware. |
 | **Git checkpoint** | Tag `FINAL-UI-CONNECTION-WIZARD` |
-| **Rollback** | `git revert --no-edit <checkpoint-commit-hash>` |
+| **Rollback** | `git revert --no-edit FINAL-UI-CONNECTION-WIZARD` |
+
+---
+
+## Phase 5 — Settings Restoration with Connection Wizard
+
+| Field | Details |
+|---|---|
+| **Status** | PASS (software/API-handler checks); physical-device checks pending |
+| **Changes** | Preserved the hosted Demo/Live selector and both ESP32 connection methods. Restored visibility of the Router Wi-Fi, Controller Parameters, Tank Distance Wizard, Flow Calibration, and Theme sections in the appropriate runtime. Hosted Settings explains that hardware configuration and calibration require the ESP32-served page and does not expose fake hardware forms. Added live station connection status updates and prevented invalid ultrasonic readings from producing a calibration preview. Existing field names and API handlers are retained. |
+| **Files changed** | `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
+| **Verification** | Node syntax checks passed. Mock-DOM/API-handler checks passed for Wi-Fi save/clear, all controller setting keys, sensor capture and invalid-sensor handling, 5 L flow calibration, hosted mode selection, both wizard methods, private-IP validation/navigation, and theme toggle. Embedded HTML regenerated and checked for all settings sections and connection content. Repository search for the removed transport and `git diff --check` passed. |
+| **Limitations** | ESP32 Preferences writes, router association, actual sensor pulses/readings, and physical dashboard navigation were not tested on hardware. |
+| **Git checkpoint** | Tag `FINAL-P5-SETTINGS-RESTORED` |
+| **Rollback** | `git revert --no-edit FINAL-P5-SETTINGS-RESTORED` |

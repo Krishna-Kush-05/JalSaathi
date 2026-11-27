@@ -361,8 +361,15 @@
           '<button type="button" class="connection-choice' + (JS.isHostedWizard() ? ' selected' : '') + '" id="mode-live" aria-pressed="' + JS.isHostedWizard() + '"><strong>Live Hardware Mode</strong><span>Connect to your ESP32 and operate the actual JalSaathi hardware.</span></button>' +
         '</div>' +
         (JS.isDemo() ? '<p class="muted mode-explanation">The simulator is active. It is not connected to a device.</p>' : '') +
-        '<div class="theme-setting"><label>Theme</label><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></div>' +
       '</section>' + (JS.isHostedWizard() ? connectionWizardHtml() : '') : '';
+
+      const themeHtml = '<section class="card theme-setting"><div><h2>Theme</h2><div class="muted">Choose a comfortable display appearance.</div></div><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></section>';
+
+      const hostedSettingsInfo = JS.mode === 'HOSTED' ?
+        '<section class="card"><div class="card-head"><h2>Router Wi-Fi Setup (AP+STA)</h2></div><p class="muted">Router credentials can only be saved to the ESP32 Preferences from the actual ESP32-served dashboard. Connect to JalSaathi Wi-Fi and open <a href="http://192.168.4.1">http://192.168.4.1</a>. This hosted page cannot save Wi-Fi settings or report device connection status.</p></section>' +
+        '<section class="card"><div class="card-head"><h2>Controller Parameters</h2></div><p class="muted">Tank capacity, residents, daily baseline, tariff, sensor calibration, flow pulses per litre, filling interval, valve type and polarity, buzzer type, and scheduled leak check are editable on the ESP32-served dashboard. Render cannot read or change the controller configuration.</p></section>' +
+        '<section class="two-col"><div class="card wizard-box"><h2>Tank Distance Wizard</h2><p class="muted">Live distance and calibration preview require a valid ultrasonic reading from the ESP32. Capture EMPTY and FULL on the local dashboard.</p></div>' +
+        '<div class="card wizard-box"><h2>Flow Calibration (5 L test)</h2><p class="muted">Live pulse count and pulses-per-litre calibration require actual YF-S201 readings. Run the 5 L calibration on the ESP32-served dashboard.</p></div></section>' : '';
 
       const wifiHtml = JS.mode === 'DEVICE' ? '<section class="card"><div class="card-head"><h2>Connection methods</h2></div>' +
         '<p><strong>1. JalSaathi Hotspot</strong> — connect to JalSaathi and open http://192.168.4.1.</p>' +
@@ -373,7 +380,7 @@
           '<div class="field"><label for="w-ssid">2.4 GHz Router SSID</label><input id="w-ssid" class="input" placeholder="HomeWiFi" value="' + h.esc(s.wssid || '') + '"></div>' +
           '<div class="field"><label for="w-pass">Wi-Fi Password</label><input id="w-pass" class="input" type="password" placeholder="' + (s.wpassSet ? '(saved on device; enter to change)' : 'Enter password') + '"></div>' +
         '</div>' +
-        '<div class="muted" data-bind="wifi-st">' + (s.staOk ? ('Connected: ' + h.esc(s.staIp)) : 'Not connected to router; JalSaathi hotspot remains active.') + '</div>' +
+        '<div class="muted" data-bind="wifi-st">' + (s.staOk === 1 && s.staIp ? ('Connected · ESP32 station IP: ' + h.esc(s.staIp)) : s.wssid ? ('Saved network: ' + h.esc(s.wssid) + ' · Station not connected · JalSaathi recovery hotspot remains active.') : 'No router credentials saved · JalSaathi hotspot remains active.') + '</div>' +
       '</form>' : '';
 
       const unavailableHtml = JS.mode === 'UNVERIFIED_DEVICE' ? '<section class="card banner warn"><div><strong>ESP32 dashboard unavailable.</strong><div class="muted">This page did not receive a valid same-origin /api/state response. No simulated readings are shown. Reconnect to the JalSaathi network or the same router as the ESP32, then reload this page.</div></div></section>' : '';
@@ -405,11 +412,13 @@
         hostedHtml +
         unavailableHtml +
         wifiHtml +
+        hostedSettingsInfo +
         deviceControlsHtml +
+        themeHtml +
       '</div>';
 
+      root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
       if (JS.mode === 'HOSTED') {
-        root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
         root.querySelector('#mode-demo').onclick = function () { JS.selectHostedMode('demo'); location.hash = '#overview'; };
         root.querySelector('#mode-live').onclick = function () { JS.selectHostedMode('live'); };
       }
@@ -507,6 +516,7 @@
       const distEl = root.querySelector('[data-bind="live-dist"]');
       const prevEl = root.querySelector('[data-bind="live-prev"]');
       const plsEl = root.querySelector('[data-bind="live-pls"]');
+      const wifiStatusEl = root.querySelector('[data-bind="wifi-st"]');
       if (!setLoaded) {
         setLoaded = true;
         [['cap', 's-cap'], ['res', 's-res'], ['lpcd', 's-lpcd'], ['tar', 's-tar'], ['emp', 's-emp'], ['ful', 's-ful'], ['ppl', 's-ppl'], ['fgr', 's-fgr'], ['vtype', 's-vtype'], ['spol', 's-spol'], ['pbz', 's-pbz'], ['schedLeak', 's-sched']].forEach(function (p) {
@@ -514,11 +524,21 @@
           if (el && s[p[0]] != null) el.value = s[p[0]];
         });
       }
-      if (distEl) distEl.textContent = h.num(s.dist, 1) + ' cm';
+      const sensorValid = s.sf !== 1 && Number.isFinite(Number(s.dist)) && Number(s.dist) >= 21;
+      if (distEl) distEl.textContent = sensorValid ? h.num(s.dist, 1) + ' cm' : 'Unavailable (sensor fault)';
       if (plsEl) plsEl.textContent = Math.round(s.pls);
       if (prevEl) {
-        const emp = Number(root.querySelector('#s-emp').value), ful = Number(root.querySelector('#s-ful').value);
-        prevEl.textContent = Math.round(emp > ful ? Math.max(0, Math.min(100, ((emp - s.dist) / (emp - ful)) * 100)) : 0) + '%';
+        const empEl = root.querySelector('#s-emp'), fulEl = root.querySelector('#s-ful');
+        if (!sensorValid || !empEl || !fulEl) prevEl.textContent = 'Unavailable';
+        else {
+          const emp = Number(empEl.value), ful = Number(fulEl.value);
+          prevEl.textContent = emp > ful ? Math.round(Math.max(0, Math.min(100, ((emp - s.dist) / (emp - ful)) * 100))) + '%' : 'Check calibration';
+        }
+      }
+      if (wifiStatusEl) {
+        if (s.staOk === 1 && s.staIp) wifiStatusEl.textContent = 'Connected · ESP32 station IP: ' + s.staIp + ' · JalSaathi recovery hotspot remains active.';
+        else if (s.wssid) wifiStatusEl.textContent = 'Saved network: ' + s.wssid + ' · Station not connected · JalSaathi recovery hotspot remains active.';
+        else wifiStatusEl.textContent = 'No router credentials saved · JalSaathi hotspot remains active.';
       }
       const saveBtn = root.querySelector('#s-save');
       if (saveBtn) saveBtn.disabled = store.conn === 'crit';
