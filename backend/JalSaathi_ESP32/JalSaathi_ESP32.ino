@@ -10,14 +10,6 @@
 #include <LiquidCrystal_I2C.h>
 #include <time.h>
 
-// Optional secure MQTT telemetry (disabled by default so core firmware compiles without PubSubClient).
-// To enable: install "PubSubClient", set ENABLE_MQTT to 1, and configure broker/TLS placeholders below.
-#define ENABLE_MQTT 0
-#if ENABLE_MQTT
-#include <WiFiClientSecure.h>
-#include <PubSubClient.h>
-#endif
-
 #include "index_html.h"
 
 // ---------- Pins ----------
@@ -111,21 +103,7 @@ char wifiSsid[33] = "";
 char wifiPass[65] = "";
 bool mdnsStarted = false;
 unsigned long lastWifiTryMs = 0;
-
-// ---------- Optional MQTT Telemetry (TLS, disabled by default) ----------
-bool mqttConnected = false;
-#if ENABLE_MQTT
-const char* MQTT_BROKER_HOST = "YOUR_MQTT_BROKER_HOST";
-const uint16_t MQTT_BROKER_PORT = 8883;
-const char* MQTT_DEVICE_ID = "jalsaathi-01";
-const char* MQTT_USER = "YOUR_DEVICE_PUBLISHER_USER";
-const char* MQTT_PASS = "YOUR_DEVICE_PUBLISHER_PASS";
-// Supply your broker's Root CA PEM certificate here for TLS verification:
-const char* MQTT_ROOT_CA = nullptr;
-WiFiClientSecure mqttTlsClient;
-PubSubClient mqttClient(mqttTlsClient);
-unsigned long lastMqttTryMs = 0, lastMqttPubMs = 0;
-#endif
+bool wifiAttemptActive = false;
 
 struct HistoryRecord {
   float level, flow, outlet;
@@ -208,18 +186,6 @@ void formatIstTime(char* buf, size_t len) {
 
 void buildStateJson(char* b, size_t len);
 
-void mqttPublishEvent(const char* code, const char* text, uint32_t t, uint32_t epoch) {
-#if ENABLE_MQTT
-  if (!mqttClient.connected()) return;
-  char topic[64], payload[200];
-  snprintf(topic, sizeof(topic), "jalsaathi/%s/events", MQTT_DEVICE_ID);
-  snprintf(payload, sizeof(payload), "{\"t\":%lu,\"ts\":%lu,\"code\":\"%s\",\"text\":\"%s\"}", (unsigned long)t, (unsigned long)epoch, code, text);
-  mqttClient.publish(topic, payload, false);
-#else
-  (void)code; (void)text; (void)t; (void)epoch;
-#endif
-}
-
 void addEvent(const char* code, const char* text) {
   EventRecord &e = eventRing[eventNext];
   e.t = millis() / 1000UL;
@@ -228,9 +194,9 @@ void addEvent(const char* code, const char* text) {
   e.code[sizeof(e.code) - 1] = 0;
   strncpy(e.text, text, sizeof(e.text) - 1);
   e.text[sizeof(e.text) - 1] = 0;
+  Serial.printf("EVENT %s: %s\n", e.code, e.text);
   eventNext = (eventNext + 1) % 50;
   if (eventCount < 50) eventCount++;
-  mqttPublishEvent(e.code, e.text, e.t, e.epoch);
 }
 
 void persistDay(bool force = false);
@@ -329,7 +295,7 @@ void saveCfg() {
   prefs.putBool("pbz", cfg.passiveBuzzer);
 }
 
-void persistDay(bool force = false) {
+void persistDay(bool force) {
   if (!dayInit) return;
   bool changed = force ||
     fabsf(dayOutletL - lastPersistedOutletL) >= 0.05f ||
@@ -402,6 +368,8 @@ void sensorTask() {
   if (now - last < 300) return;
   last = now;
   float c = readCm();
+  const char* invalidReason = c < 0 ? "no echo/timeout" : c < MIN_VALID_CM ? "below blind-zone limit" : c > cfg.emptyCm + 10 ? "beyond calibration bound" : "valid";
+  Serial.printf("Ultrasonic raw: %.1f cm, %s\n", c, invalidReason);
   if (c >= MIN_VALID_CM && c <= cfg.emptyCm + 10) {
     bool wasFault = sensorFault;
     badReads = 0;
@@ -651,9 +619,11 @@ void controlTask() {
 }
 
 void startSta() {
-  if (wifiSsid[0] == 0) return;
+  if (wifiSsid[0] == 0 || WiFi.status() == WL_CONNECTED || wifiAttemptActive) return;
+  Serial.println("Connecting to mobile hotspot / router...");
   WiFi.begin(wifiSsid, wifiPass);
   lastWifiTryMs = millis();
+  wifiAttemptActive = true;
 }
 
 void networkTask() {
@@ -663,15 +633,26 @@ void networkTask() {
   bool staConnected = (WiFi.status() == WL_CONNECTED);
   if (staConnected && !wasStaConnected) {
     wasStaConnected = true;
+    wifiAttemptActive = false;
     addEvent("WIFI_CONNECTED", "Connected to router Wi-Fi.");
+    Serial.println("STA CONNECTED");
+    Serial.print("STA IP: "); Serial.println(WiFi.localIP());
     if (!mdnsStarted) mdnsStarted = MDNS.begin("jalsaathi");
     configTime(19800, 0, "pool.ntp.org", "time.nist.gov");
   }
   else if (!staConnected && wasStaConnected) {
     wasStaConnected = false;
     addEvent("WIFI_DISCONNECTED", "Router Wi-Fi disconnected; AP fallback active.");
+    Serial.println("STA DISCONNECTED; JalSaathi AP remains available.");
+    wifiAttemptActive = false;
   }
-  if (!staConnected && wifiSsid[0] != 0 && now - lastWifiTryMs >= 15000UL) {
+  if (!staConnected && wifiAttemptActive && now - lastWifiTryMs >= 20000UL) {
+    Serial.println("Router connection failed; will retry while AP remains available.");
+    WiFi.disconnect(false);
+    wifiAttemptActive = false;
+    lastWifiTryMs = now - 5000UL;
+  }
+  if (!staConnected && !wifiAttemptActive && wifiSsid[0] != 0 && now - lastWifiTryMs >= 15000UL) {
     startSta();
   }
   if (staConnected && !ntpSynced && now - lastNtpCheckMs >= 2000UL) {
@@ -683,41 +664,6 @@ void networkTask() {
       addEvent("NTP_SYNCED", "IST time synchronized via NTP.");
     }
   }
-}
-
-void mqttTask() {
-#if ENABLE_MQTT
-  if (WiFi.status() != WL_CONNECTED) {
-    mqttConnected = false;
-    return;
-  }
-  unsigned long now = millis();
-  if (!mqttClient.connected()) {
-    mqttConnected = false;
-    if (now - lastMqttTryMs < 10000UL) return;
-    lastMqttTryMs = now;
-    if (MQTT_ROOT_CA) mqttTlsClient.setCACert(MQTT_ROOT_CA);
-    mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
-    mqttClient.setBufferSize(1300);
-    char willTopic[64];
-    snprintf(willTopic, sizeof(willTopic), "jalsaathi/%s/status", MQTT_DEVICE_ID);
-    if (mqttClient.connect(MQTT_DEVICE_ID, MQTT_USER, MQTT_PASS, willTopic, 0, true, "offline")) {
-      mqttConnected = true;
-      mqttClient.publish(willTopic, "online", true);
-    }
-    return;
-  }
-  mqttConnected = true;
-  mqttClient.loop();
-  if (now - lastMqttPubMs >= 5000UL) {
-    lastMqttPubMs = now;
-    static char jb[1300];
-    char topic[64];
-    buildStateJson(jb, sizeof(jb));
-    snprintf(topic, sizeof(topic), "jalsaathi/%s/state", MQTT_DEVICE_ID);
-    mqttClient.publish(topic, jb, true);
-  }
-#endif
 }
 
 const char* alertText() {
@@ -797,23 +743,25 @@ void localTask() {
   last = now;
   char a[20], b[20];
   if (page == 0) {
-    if (levelPct < 0) snprintf(a, 20, "Lvl --%%  P:%s", pumpOn ? "ON" : "OFF");
-    else snprintf(a, 20, "Lvl %3.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
-    if (fault == F_FILL_FAIL) snprintf(b, 20, "FILL FAIL FAULT");
-    else if (fault == F_TIMEOUT) snprintf(b, 20, "RUN TIMEOUT");
-    else if (sensorFault) snprintf(b, 20, "SENSOR FAULT");
-    else snprintf(b, 20, "Mode:%s%s", autoMode ? "AUTO" : "MAN", autoOverride ? "*" : "");
+    if (levelPct < 0) snprintf(a, 20, "Lvl:--%% P:%s", pumpOn ? "ON" : "OFF");
+    else snprintf(a, 20, "Lvl:%2.0f%% P:%s", levelPct, pumpOn ? "ON" : "OFF");
   }
   else if (page == 1) {
-    snprintf(a, 20, "Out:%5.0fL", dayOutletL);
-    snprintf(b, 20, "Flow:%5.1f L/m", flowLpm);
+    snprintf(a, 20, "%s V:%s", autoMode ? "AUTO" : "MANUAL", valveOpen ? "OPEN" : "CLOSED");
   }
   else {
     const char* stStr = (fault != F_NONE || sensorFault) ? "FAULT" : leakActive() ? "LEAKCHK" : leakSuspected ? "SUSPECT" : (excess() > 0 ? "HIGHUSE" : "OK");
-    snprintf(a, 20, "%-7s V:%s", stStr, valveOpen ? "OPEN" : "CLSD");
-    if (WiFi.status() == WL_CONNECTED) snprintf(b, 20, "%s", WiFi.localIP().toString().c_str());
-    else snprintf(b, 20, "AP 192.168.4.1");
+    snprintf(a, 20, "%s", stStr);
   }
+  if (fault == F_FILL_FAIL) snprintf(a, 20, "FAULT:FILL FAIL");
+  else if (fault == F_TIMEOUT) snprintf(a, 20, "FAULT:TIMEOUT");
+  else if (sensorFault) snprintf(a, 20, "FAULT:SENSOR");
+  float shownOutlet = dayOutletL;
+  if (shownOutlet >= 1000.0f) {
+    if (flowLpm < 10.0f) snprintf(b, 20, "F:%.1fL/m U:%.0fkL", flowLpm, shownOutlet / 1000.0f);
+    else snprintf(b, 20, "F:%.0fL/m U:%.0fkL", flowLpm, shownOutlet / 1000.0f);
+  } else if (flowLpm < 10.0f) snprintf(b, 20, "F:%.1fL/m U:%.1fL", flowLpm, shownOutlet);
+  else snprintf(b, 20, "F:%.0fL/m U:%.0fL", flowLpm, shownOutlet);
   lcd.setCursor(0, 0);
   lcd.printf("%-16s", a);
   lcd.setCursor(0, 1);
@@ -841,10 +789,10 @@ void buildStateJson(char* b, size_t len) {
   char istStr[24] = "";
   formatIstTime(istStr, sizeof(istStr));
   snprintf(b, len,
-"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"staOk\":%d,\"staIp\":\"%s\",\"wssid\":\"%s\",\"wpassSet\":%d,\"mdns\":%d,\"ntp\":%d,\"time\":\"%s\",\"mqttEn\":%d,\"mqttOk\":%d,\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
+"{\"lvl\":%.1f,\"cap\":%.1f,\"pump\":%d,\"auto\":%d,\"ovr\":%d,\"rest\":%lu,\"fault\":%d,\"sf\":%d,\"valve\":%d,\"vtype\":%d,\"spol\":%d,\"lphase\":%d,\"lsus\":%d,\"schedLeak\":%d,\"mute\":%d,\"pbz\":%d,\"led\":\"%s\",\"staOk\":%d,\"staIp\":\"%s\",\"wssid\":\"%s\",\"wpassSet\":%d,\"mdns\":%d,\"ntp\":%d,\"time\":\"%s\",\"flow\":%.2f,\"cons\":%.1f,\"outlet\":%.1f,\"base\":%.1f,\"exc\":%.1f,"
 "\"cc\":%.2f,\"ce\":%.2f,\"ovf\":%d,\"night\":%d,\"nres\":\"%s\",\"alert\":\"%s\",\"msg\":\"%s\","
 "\"emp\":%.1f,\"ful\":%.1f,\"res\":%d,\"lpcd\":%.0f,\"tar\":%.2f,\"ppl\":%.1f,\"fgr\":%d,\"dist\":%.1f,\"fc\":%d,\"pls\":%lu,\"dpls\":%lu,\"run\":%lu,\"cyc\":%lu,\"up\":%lu}"  ,
-  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, staOk, staIp, wifiSsid, wifiPass[0] != 0, mdnsStarted, ntpSynced, istStr, ENABLE_MQTT, mqttConnected, flowLpm, cons, dayOutletL, baseline(), ex,
+  levelPct, cfg.cap, pumpOn, autoMode, autoOverride, restRem, (int)fault, sensorFault, valveOpen, cfg.valveNC, cfg.solActiveLow, (int)leakPhase, leakSuspected, cfg.schedLeak, alarmMuted, cfg.passiveBuzzer, ledColor, staOk, staIp, wifiSsid, wifiPass[0] != 0, mdnsStarted, ntpSynced, istStr, flowLpm, cons, dayOutletL, baseline(), ex,
   cons / 1000.0f * cfg.tariff, ex / 1000.0f * cfg.tariff, overflowStops, nl, nightMsg, alertText(), lastMsg,
   cfg.emptyCm, cfg.fullCm, cfg.res, cfg.lpcd, cfg.tariff, cfg.ppl, cfg.fillGrace, distCm, (int)fault,
   (unsigned long)totalPulse, (unsigned long)dayPulses, (unsigned long)(runSecondsToday + (pumpOn ? (millis() - pumpOnSince) / 1000UL : 0)),
@@ -968,6 +916,8 @@ void handleSet() {
     prefs.putString("wssid", "");
     prefs.putString("wpass", "");
     WiFi.disconnect(false);
+    wifiAttemptActive = false;
+    lastWifiTryMs = millis();
     say("Wi-Fi credentials cleared");
     addEvent("WIFI_CLEARED", "Stored router Wi-Fi credentials cleared.");
     corsHeaders();
@@ -989,6 +939,9 @@ void handleSet() {
           prefs.putString("wpass", wifiPass);
         }
       }
+      WiFi.disconnect(false);
+      wifiAttemptActive = false;
+      lastWifiTryMs = millis() - 15000UL;
       startSta();
       addEvent("WIFI_SAVED", "Router Wi-Fi credentials updated.");
     }
@@ -1078,6 +1031,8 @@ void handleOptions() {
 }
 
 void setup() {
+  Serial.begin(115200);
+  delay(50);
   relayWrite(PUMP_RELAY_PIN, false);
   pinMode(PUMP_RELAY_PIN, OUTPUT);
   relayWrite(PUMP_RELAY_PIN, false);
@@ -1104,8 +1059,10 @@ void setup() {
   lcd.backlight();
   lcd.print("JalSaathi");
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("JalSaathi", "12345678");
+  bool apStarted = WiFi.softAP("JalSaathi", "12345678");
   WiFi.setSleep(false);
+  Serial.println(apStarted ? "JalSaathi AP started." : "JalSaathi AP failed to start.");
+  Serial.print("AP IP: "); Serial.println(WiFi.softAPIP());
   mdnsStarted = MDNS.begin("jalsaathi");
   startSta();
   server.on("/", []() {
@@ -1129,14 +1086,11 @@ void setup() {
   server.begin();
   pumpOffSince = millis() - MIN_REST_MS;
   triggerBeep(1, 120, 0);
-  lcd.setCursor(0, 1);
-  lcd.print("192.168.4.1");
 }
 
 void loop() {
   server.handleClient();
   networkTask();
-  mqttTask();
   sensorTask();
   flowTask();
   dayTask();

@@ -50,7 +50,7 @@
       lvl: 44, cap: 500, pump: 0, auto: 1, ovr: 0, rest: 0, fault: 0, fc: 0, sf: 0,
       valve: 1, vtype: 1, spol: 1, lphase: 0, lsus: 0, schedLeak: 0, mute: 0, pbz: 0, led: 'green',
       staOk: 1, staIp: '192.168.1.42 (Demo)', wssid: 'DemoRouter', wpassSet: 1, mdns: 1, ntp: 1,
-      time: new Date().toISOString().slice(0, 19).replace('T', ' '), mqttEn: 0, mqttOk: 0,
+      time: new Date().toISOString().slice(0, 19).replace('T', ' '),
       flow: 3.2, cons: 310, outlet: 310, base: 540, exc: 0, cc: 8, ce: 0, ovf: 1, night: -1,
       nres: 'No suspected leakage detected', alert: 'System normal', msg: 'ok',
       emp: 120, ful: 25, res: 4, lpcd: 135, tar: 25, ppl: 450, fgr: 30,

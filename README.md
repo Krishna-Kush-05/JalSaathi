@@ -1,66 +1,39 @@
-# JalSaathi - Water Accounting Controller
+# JalSaathi Water Controller
 
-Retrofit controller for one overhead water tank (row house, or one common society tank). An ESP32 reads the tank level
-(JSN-SR04T) and the litres pumped (YF-S201 at the pump outlet), runs the pump automatically, and serves a dashboard that
-shows how much water the building used, whether that is above its expected baseline, and what it costs.
+The ESP32 serves the live dashboard and owns sensor readings, pump and valve safety, water accounting, alerts, and commands. The hosted Render page remains a clearly marked simulator.
 
-**Terms (never mixed up in the UI)**
-- *Water consumption* = litres pumped - change in stored tank volume.
-- *Abnormal consumption* = consumption above baseline (residents x litres/person/day). Not a leak.
-- *Water loss* is **not measured** (one flow sensor cannot prove it). The night check only reports a **suspected** leak.
-- *Estimated Consumption Cost* = consumption/1000 x tariff. *Estimated Excess Consumption Cost* = excess/1000 x tariff.
+## Connect
 
-## Folders
-```
-frontend/   dashboard (plain HTML/CSS/JS, no build): index.html, css/style.css, js/app.js, js/pages.js, js/demo.js
-backend/    ESP32 firmware: JalSaathi_ESP32/JalSaathi_ESP32.ino + generated index_html.h (the dashboard, gzipped)
-tools/      build_ui_header.py  (frontend -> backend/.../index_html.h)
-render.yaml, .github/workflows/pages.yml   optional static hosting of the demo
-```
+**Direct JalSaathi hotspot:** power the ESP32, join Wi-Fi `JalSaathi` (password `12345678`), then open `http://192.168.4.1`. This works without internet or a router.
 
-## Run
-- **Demo, no hardware:** open `frontend/index.html` in a browser (or deploy it). Six scenario buttons simulate the device.
-- **Real device:** Arduino IDE -> board *ESP32 Dev Module*, install library *LiquidCrystal I2C*, open
-  `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, upload. Join Wi-Fi **JalSaathi** (password `12345678`), open **http://192.168.4.1**.
-- **After editing the frontend:** `python tools/build_ui_header.py`, then upload the sketch again.
+**Mobile hotspot / router:** first open the dashboard over the JalSaathi hotspot. In Settings, enter the 2.4 GHz hotspot SSID and password and choose **Save Wi-Fi**. Connect the laptop to the same hotspot. The ESP32 keeps its JalSaathi access point active and prints its actual station IP to Serial Monitor. Open that IP with `http://`.
 
-## Wiring
-| Part | ESP32 pin |
-|---|---|
-| JSN-SR04T TRIG / ECHO | 5 / 18 (ECHO through a 5 V -> 3.3 V divider) |
-| YF-S201 signal | 34 (needs a 10 k pull-up to 3.3 V; divider if the sensor runs at 5 V) |
-| Pump relay | 27 (active-LOW; set `RELAY_ACTIVE_LOW` in the sketch if yours is not) |
+**Serial Monitor:** set baud rate to **115200**. The monitor reports AP startup and IP, station connection attempts/results and IP, ultrasonic distance/validity, and pump/valve/fault events. Passwords are never printed. IP addresses are not shown on the LCD.
+
+## Firmware and UI
+
+Open `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino` in Arduino IDE, select **ESP32 Dev Module**, install **LiquidCrystal I2C**, and upload. After frontend edits, run `python tools/build_ui_header.py` and upload again. The generated `backend/JalSaathi_ESP32/index_html.h` embeds the dashboard served by the ESP32.
+
+The dashboard reads `/api/state`, `/api/events`, and `/api/history`; commands go to `/api/cmd`, and configuration goes to `/api/set`. Browser requests are same-origin when using the ESP32 dashboard. Hosted HTTPS is demo-only and does not connect to the device.
+
+## Hardware pins
+
+| Component | GPIO |
+|---|---:|
+| JSN-SR04T TRIG / ECHO | 5 / 18 |
+| YF-S201 | 34 |
+| Pump relay | 27 |
+| Solenoid relay | 26 |
+| Green / amber / red LEDs | 15 / 2 / 4 |
 | Buzzer | 21 |
-| LCD I2C 0x27 | SDA 23, SCL 22 |
-Power the 5 V pump from its own supply with a common GND. Keep the water surface at least 21 cm from the ultrasonic sensor.
-GPIO 26 (old solenoid relay) is held OFF; solenoid, LEDs and switch are not part of this design.
+| LCD SDA / SCL | 23 / 22 |
 
-## First-time setup (Settings page)
-1. Enter tank capacity (L), residents, baseline L/person/day (135 is a typical planning norm; verify locally), tariff (Rs/KL).
-2. With the tank empty press **Capture EMPTY**, with it full press **Capture FULL**, then **Save**.
-3. Flow calibration: Start, pour exactly 5 L through the sensor, Stop, **Use this value**, Save.
+Use a 5 V to 3.3 V divider on ultrasonic ECHO. GPIO 34 needs an external pull-up to 3.3 V; protect it if the flow sensor output is 5 V. Keep sensor distance within the calibrated range and JSN-SR04T blind zone (at least 21 cm). Use a properly rated relay/contactor and supply for the pump.
 
-## Controller rules
-Auto: pump starts at <=25 % and stops at >=90 % (counts an overflow prevented), 30 s rest between runs. Faults that stop the pump:
-no flow for 8 s (dry-run), run longer than 10 min, invalid level sensor. Dry-run and timeout stay latched until **Clear fault**.
-Manual mode: Start/Stop button; a stop is always allowed, safety stops still apply. Night check pauses auto-fill and reports
-"Suspected leak" if the level falls more than 5 % while idle (demo length 3 min; a real install needs an RTC/NTP schedule).
+## LCD
 
-## HTTP API (served by the ESP32, all GET)
-`/api/state` live values | `/api/cmd?a=auto|manual|pump|clear|night|resetday` | `/api/set?cap=&emp=&ful=&res=&lpcd=&tar=&ppl=` |
-`/api/events` last 50 events | `/api/history` last 120 samples (30 s apart; `pumped` = litres per interval, `lvl` = -1 when unknown).
+The second line continuously shows outlet flow and cumulative outlet litres today. The first line rotates level/pump, mode/valve, and warning/fault status. Large totals switch to kilolitres to fit the 16-character display.
 
-## Presentation demo (real hardware, two buckets)
-1. Tank below 25 % -> pump starts, tank fills, pump stops at 90 %. 2. Pull the sump dry -> no-flow fault + buzzer.
-3. Cover the sensor -> sensor fault, pump off. 4. Run night check, loosen a fitting -> "Suspected leak".
-5. Set baseline to ~2 L/person -> Abnormal consumption and Estimated Excess Consumption Cost appear.
+## Hardware acceptance checks
 
-## Hosting the demo
-GitHub Pages: push to `main` (workflow included). Render: static site, publish directory `frontend` (`render.yaml`).
-A hosted HTTPS page cannot call the `http://` device (browser mixed-content rule), so hosted = demo only; live hardware uses the
-page the ESP32 serves.
-
-## Honest limits
-YF-S201 is about +/-10 %. The 5 V pump stands in for an AC pump (needs a rated contactor). No real-time clock: "today" is a
-24 h window since boot/reset (totals survive a reboot). Ultrasonic resolution is about 1 cm, so leak detection is coarse on a
-small bucket. No login on the Wi-Fi hotspot or API.
+Verify both connection methods, live tank and flow readings, every pump/valve/alarm/leak/settings command, router reconnect/failure fallback, and the fixed LCD flow/usage line on the assembled hardware. Software inspection does not verify physical sensor wiring, relay polarity, or radio association.

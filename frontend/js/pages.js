@@ -312,26 +312,20 @@
     render: function (root) {
       const s = store.state || {};
       const hostedHtml = JS.mode === 'HOSTED' ? '<section class="card form-grid">' +
-        '<div class="field"><label for="s-addr">Device address (optional)</label><input id="s-addr" class="input" placeholder="http://192.168.4.1" value="' + h.esc(store.addr) + '"><div class="muted">Leave blank to use Demo or MQTT mode.</div></div>' +
+        '<div class="field"><strong>Demo Mode</strong><div class="muted">This hosted page simulates readings and is not connected to hardware.</div></div>' +
         '<div class="field"><label>Theme</label><button type="button" class="btn" id="s-theme">Toggle Light / Dark</button></div>' +
-      '</section>' +
-      '<form id="mqtt-form" class="card">' +
-        '<div class="card-head"><h2>Hosted MQTT Telemetry (Read-Only)</h2><div class="ctrl-row"><button type="submit" class="btn btn-primary">Connect MQTT</button><button type="button" class="btn btn-ghost" id="m-clear">Disconnect</button></div></div>' +
-        '<div class="form-grid">' +
-          '<div class="field"><label for="m-url">Broker WSS URL</label><input id="m-url" class="input" placeholder="wss://broker.example.com:8084/mqtt" value="' + h.esc(store.mqttUrl) + '"></div>' +
-          '<div class="field"><label for="m-topic">Topic Prefix</label><input id="m-topic" class="input" placeholder="jalsaathi/jalsaathi-01" value="' + h.esc(store.mqttTopic) + '"></div>' +
-          '<div class="field"><label for="m-user">Read-only Username (optional)</label><input id="m-user" class="input" value="' + h.esc(store.mqttUser) + '"></div>' +
-          '<div class="field"><label for="m-pass">Read-only Password (optional)</label><input id="m-pass" class="input" type="password" value="' + h.esc(store.mqttPass) + '"></div>' +
-        '</div>' +
-      '</form>' : '';
+      '</section>' : '';
 
-      const wifiHtml = !JS.isRemoteViewOnly() ? '<form id="wifi-form" class="card">' +
-        '<div class="card-head"><h2>Router Wi-Fi Setup (AP+STA)</h2><div class="ctrl-row"><button type="submit" class="btn btn-primary" id="w-save">Save Wi-Fi</button><button type="button" class="btn btn-ghost" id="w-clear">Clear Wi-Fi</button></div></div>' +
+      const wifiHtml = JS.mode === 'DEVICE' ? '<section class="card"><div class="card-head"><h2>Connection methods</h2></div>' +
+        '<p><strong>1. JalSaathi Hotspot</strong> — connect to JalSaathi and open http://192.168.4.1.</p>' +
+        '<p><strong>2. Mobile Hotspot / Router</strong> — connect the laptop and ESP32 to the same 2.4 GHz network, then open the STA IP printed in Serial Monitor.</p></section>' +
+        '<form id="wifi-form" class="card">' +
+        '<div class="card-head"><h2>Router Wi-Fi Setup</h2><div class="ctrl-row"><button type="submit" class="btn btn-primary" id="w-save">Save Wi-Fi</button><button type="button" class="btn btn-ghost" id="w-clear">Clear Wi-Fi</button></div></div>' +
         '<div class="form-grid">' +
           '<div class="field"><label for="w-ssid">2.4 GHz Router SSID</label><input id="w-ssid" class="input" placeholder="HomeWiFi" value="' + h.esc(s.wssid || '') + '"></div>' +
           '<div class="field"><label for="w-pass">Wi-Fi Password</label><input id="w-pass" class="input" type="password" placeholder="' + (s.wpassSet ? '(saved on device; enter to change)' : 'Enter password') + '"></div>' +
         '</div>' +
-        '<div class="muted" data-bind="wifi-st">' + (s.staOk ? ('Connected: ' + h.esc(s.staIp) + ' (or jalsaathi.local)') : 'Not connected to router; AP 192.168.4.1 active.') + '</div>' +
+        '<div class="muted" data-bind="wifi-st">' + (s.staOk ? ('Connected: ' + h.esc(s.staIp)) : 'Not connected to router; JalSaathi hotspot remains active.') + '</div>' +
       '</form>' : '';
 
       setLoaded = !!store.state;
@@ -368,36 +362,7 @@
         '</section>' +
       '</div>';
 
-      if (JS.mode === 'HOSTED') {
-        root.querySelector('#s-addr').onchange = function (e) {
-          store.addr = e.target.value.trim();
-          if (store.addr && !/^https?:\/\//i.test(store.addr)) { store.addr = 'http://' + store.addr; e.target.value = store.addr; }
-          try { localStorage.setItem('js_addr', store.addr); } catch (_) {}
-          JS.pollNow(true);
-        };
-        root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
-        root.querySelector('#mqtt-form').onsubmit = function (e) {
-          e.preventDefault();
-          store.mqttUrl = root.querySelector('#m-url').value.trim();
-          store.mqttTopic = root.querySelector('#m-topic').value.trim() || 'jalsaathi/jalsaathi-01';
-          store.mqttUser = root.querySelector('#m-user').value.trim();
-          store.mqttPass = root.querySelector('#m-pass').value;
-          try {
-            localStorage.setItem('js_mqtt_url', store.mqttUrl);
-            localStorage.setItem('js_mqtt_topic', store.mqttTopic);
-            localStorage.setItem('js_mqtt_user', store.mqttUser);
-            localStorage.setItem('js_mqtt_pass', store.mqttPass);
-          } catch (_) {}
-          JS.connectMqtt();
-        };
-        root.querySelector('#m-clear').onclick = function () {
-          store.mqttUrl = '';
-          try { localStorage.removeItem('js_mqtt_url'); } catch (_) {}
-          root.querySelector('#m-url').value = '';
-          JS.connectMqtt();
-          JS.pollNow(true);
-        };
-      }
+      if (JS.mode === 'HOSTED') root.querySelector('#s-theme').onclick = function () { document.querySelector('[data-toggle-theme]').click(); };
 
       const wifiForm = root.querySelector('#wifi-form');
       if (wifiForm) {
@@ -501,7 +466,7 @@
         prevEl.textContent = Math.round(emp > ful ? Math.max(0, Math.min(100, ((emp - s.dist) / (emp - ful)) * 100)) : 0) + '%';
       }
       const saveBtn = root.querySelector('#s-save');
-      if (saveBtn) saveBtn.disabled = store.conn === 'crit' || JS.isRemoteViewOnly();
+      if (saveBtn) saveBtn.disabled = store.conn === 'crit';
     }
   };
 })();

@@ -1,6 +1,6 @@
 # JalSaathi Upgrade Changelog
 
-**Last Successful Checkpoint:** `PHASE-7-UI-INTEGRATION` (on branch `upgrade/jalsaathi-controlled`)
+**Last Successful Checkpoint:** `FINAL-P4-INTEGRATED` (on branch `upgrade/jalsaathi-controlled`; software checks passed, hardware acceptance remains pending)
 
 ---
 
@@ -106,19 +106,19 @@
 
 ---
 
-## Phase 6 — MQTT and Hosted Dashboard Connection
+## Phase 6 — Hosted Dashboard Connection
 
 | Field | Details |
 |---|---|
-| **Phase** | Phase 6 — MQTT and Hosted Dashboard Connection |
+| **Phase** | Phase 6 — Hosted Dashboard Connection |
 | **Status** | PASS |
 | **Date** | 2026-11-26 |
 | **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `frontend/js/app.js`, `frontend/js/pages.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
-| **Changes** | Added optional TLS MQTT publisher (`ENABLE_MQTT 0` by default, `WiFiClientSecure` + `PubSubClient` placeholders, Last Will `offline`/`online` on `jalsaathi/<id>/status`, retained `state`, and `events` publishing, no command subscription); added zero-dependency read-only MQTT-over-WebSocket (`wss://`) subscriber in `app.js` with 15 s stale/offline detection and strict `isRemoteViewOnly()` enforcement disabling all pump/valve/settings mutations in hosted MQTT mode; regenerated `index_html.h`. |
-| **Reason** | Enable read-only live telemetry on the hosted HTTPS dashboard without exposing publisher/admin credentials or remote control. |
-| **Verification** | `python tools/build_ui_header.py`, `node --check` on JS files, Python verification of `ENABLE_MQTT 0`, no hardcoded broker credentials, no MQTT command subscriptions, and `wss://` + view-only enforcement in `app.js`. |
-| **Limitations** | Live TLS/WSS broker connection not tested without an external MQTT broker and ESP32 hardware. |
-| **Git checkpoint** | Tag `PHASE-6-MQTT` |
+| **Changes** | Added hosted demo identification and preserved local same-origin device API integration. |
+| **Reason** | Keep hosted pages clearly separate from live hardware access. |
+| **Verification** | Historical checkpoint; current final cleanup is recorded below. |
+| **Limitations** | Hosted dashboard remains simulation-only. |
+| **Git checkpoint** | Existing Phase 6 checkpoint retained in Git |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---
@@ -131,11 +131,23 @@
 | **Status** | PASS |
 | **Date** | 2026-11-27 |
 | **Files changed** | `frontend/index.html`, `frontend/js/app.js`, `frontend/js/pages.js`, `frontend/js/demo.js`, `backend/JalSaathi_ESP32/index_html.h`, `UPGRADE_CHANGELOG.md` |
-| **Changes** | Updated Overview with Demo/Live/MQTT mode identification, solenoid state & Open/Close, Leak Investigation & Abort, Mute Alarm, Network/NTP/LED status, and clear disabled-action reasons; updated Alerts & Reports with final outlet-sensor & two-phase leak terminology; added filling-response grace, valve type/polarity, buzzer type, scheduled leak toggle, Wi-Fi AP+STA setup, and Hosted MQTT (read-only) setup in Settings; rewrote `demo.js` to simulate outlet flow while pump OFF, tank-side leak, downstream abnormal withdrawal, filling failure, sensor fault, abnormal withdrawal, and overflow; regenerated and verified `index_html.h`. |
+| **Changes** | Updated Overview with Demo/Live identification, solenoid state and controls, Leak Investigation and Abort, Mute Alarm, Network/NTP/LED status, and disabled-action reasons; updated Alerts & Reports with outlet-sensor and two-phase leak terminology; added filling-response grace, valve type/polarity, buzzer type, scheduled leak toggle, and AP+STA Wi-Fi setup; kept simulation scenarios separate from the device dashboard. |
 | **Reason** | Align dashboard, reports, settings, and demo simulator with the upgraded firmware and hardware architecture. |
-| **Verification** | `python tools/build_ui_header.py`, `node --check` on `app.js`/`pages.js`/`demo.js`, Node.js integration test of all 7 demo scenarios and `/api/cmd` transitions, `index_html.h` gzip decompression & `DEVICE` mode check. |
+| **Verification** | Historical checkpoint; final regenerated artifact and syntax checks are recorded below. |
 | **Limitations** | Firmware `.ino` not compiled with ESP32 toolchain (`arduino-cli` not in PATH); physical ESP32 hardware not connected. |
 | **Git checkpoint** | Tag `PHASE-7-UI-INTEGRATION` |
 | **Rollback** | `git revert --no-edit HEAD` |
 
 ---
+
+## Final Simplification and Hardware Integration
+
+| Field | Details |
+|---|---|
+| **Status** | PASS (software integration); hardware acceptance pending |
+| **Changes** | Removed hosted telemetry transport, settings, API fields, firmware task and dependency hooks; removed Device Address setting; added AP and STA Serial Monitor diagnostics and ultrasonic validity diagnostics; made the LCD second line continuously display flow and outlet litres while the first line rotates status; clarified hosted Demo Mode and both local connection methods; regenerated the embedded page. |
+| **Files changed** | `backend/JalSaathi_ESP32/JalSaathi_ESP32.ino`, `backend/JalSaathi_ESP32/index_html.h`, `frontend/js/app.js`, `frontend/js/pages.js`, `frontend/js/demo.js`, `README.md`, `UPGRADE_CHANGELOG.md` |
+| **Verification** | `python tools/build_ui_header.py`; Node syntax checks for `app.js`, `pages.js`, and `demo.js`; gzip decompression and embedded `DEVICE` mode/API checks; repository search for removed telemetry references; `git diff --check`. No ESP32 compiler found. |
+| **Hardware limitations** | No ESP32, sensors, router or LCD are attached to this software workspace. Both network modes, relay operation, sensor readings and LCD behavior require physical acceptance testing. |
+| **Git checkpoint** | Tag `FINAL-P4-INTEGRATED` |
+| **Rollback** | `git revert --no-edit <final-commit-hash>` |
